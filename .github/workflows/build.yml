@@ -127,7 +127,8 @@ jobs:
           KEY: ${{ secrets.KEYSTORE_BASE64 }}
           LADYBIRD_KEYSTORE: ${{ runner.temp }}/release.jks
           LADYBIRD_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          LADYBIRD_KEY_ALIAS: browser
+          LADYBIRD_KEY_ALIAS: my-key-alias
+          LADYBIRD_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || secrets.KEYSTORE_PASSWORD }}
         run: |
           echo "$KEY" | base64 -d > "$LADYBIRD_KEYSTORE"
           ./gradlew --no-daemon assembleRelease "-PladybirdNativeBuildDir=$GITHUB_WORKSPACE/engine/Build/android-arm64-v8a"
