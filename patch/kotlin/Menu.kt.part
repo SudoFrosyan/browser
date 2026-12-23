@@ -1,0 +1,97 @@
+    private fun applyFixedSettings() {
+        // Без этого движок при каждом запуске стирает сессионные куки и сайты разлогинивают.
+        engineSettings.set("restorePreviousSession", true)
+        val lists = listOf(
+            EngineSettings.Subscription("adguardRussian", "https://filters.adtidy.org/extension/ublock/filters/1.txt", true),
+            EngineSettings.Subscription("adguardMobile", "https://filters.adtidy.org/extension/ublock/filters/11.txt", true),
+        )
+        engineSettings.setSubscriptions(lists)
+        engineSettings.setBuiltInList("easyList", true)
+        engineSettings.setBuiltInList("easyPrivacy", true)
+        engineSettings.setContentBlockingEnabled(true)
+    }
+
+    private fun showMenu() {
+        val popup = androidx.appcompat.widget.PopupMenu(this, binding.menuButton)
+        popup.menu.add(0, 1, 0, "История")
+        popup.menu.add(0, 2, 1, "Загрузки")
+        popup.menu.add(0, 3, 2, "Удалить данные")
+        popup.setOnMenuItemClickListener {
+            when (it.itemId) {
+                1 -> showHistory()
+                2 -> showDownloads()
+                else -> showDeleteData()
+            }
+            true
+        }
+        popup.show()
+    }
+
+    private fun showDeleteData(onDone: () -> Unit = {}) {
+        menuDialog()
+            .setTitle("Удалить данные")
+            .setItems(arrayOf("Текущего сайта", "Выбрать сайт", "Вообще все")) { _, which ->
+                when (which) {
+                    0 -> {
+                        val host = siteOf(activeTab?.pageUrl)
+                        if (host == null)
+                            Toast.makeText(this, "Сайт не открыт", Toast.LENGTH_SHORT).show()
+                        else
+                            confirmDelete("Удалить данные $host?") { deleteSite(host); onDone() }
+                    }
+                    1 -> chooseSite(onDone)
+                    else -> confirmDelete("Удалить всё: куки, данные сайтов, кэш и историю?") { deleteEverything(); onDone() }
+                }
+            }
+            .show()
+    }
+
+    private fun confirmDelete(question: String, delete: () -> Unit) {
+        menuDialog()
+            .setTitle(question)
+            .setPositiveButton("Удалить") { _, _ ->
+                delete()
+                Toast.makeText(this, "Удалено", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun siteOf(url: String?): String? = url?.takeIf { BrowserStore.isRecordable(it) }
+        ?.let { Uri.parse(it).host?.lowercase()?.removePrefix("www.") }
+
+    private fun knownUrls(): List<String> =
+        store.history.map { it.url } + tabs.map { it.pageUrl } + store.closedTabs.map { it.url }
+
+    private fun chooseSite(onDone: () -> Unit) {
+        val sites = knownUrls().mapNotNull { siteOf(it) }.distinct().sorted()
+        if (sites.isEmpty()) {
+            Toast.makeText(this, "Список сайтов пуст", Toast.LENGTH_SHORT).show()
+            return
+        }
+        menuDialog()
+            .setTitle("Выбрать сайт")
+            .setItems(sites.toTypedArray()) { _, i ->
+                confirmDelete("Удалить данные ${sites[i]}?") { deleteSite(sites[i]); onDone() }
+            }
+            .show()
+    }
+
+    private fun deleteSite(host: String) {
+        fun matches(url: String) = siteOf(url)?.let { it == host || it.endsWith(".$host") } == true
+        val origins = mutableSetOf("https://$host", "https://www.$host", "http://$host", "http://www.$host")
+        knownUrls().filter { matches(it) }.forEach {
+            val uri = Uri.parse(it)
+            origins.add("${uri.scheme}://${uri.encodedAuthority}")
+        }
+        origins.forEach { nativeSetSitePermissionDecision(it, "clear-site-data", "") }
+        store.history.filter { matches(it.url) }.forEach { store.removeHistory(it) }
+        store.forgetClosedTabs { matches(it.url) }
+        tabs.filter { matches(it.pageUrl) }.forEach { it.view?.impl?.reload() }
+    }
+
+    private fun deleteEverything() {
+        nativeClearBrowsingData(0L, true, true, true)
+        store.clearHistory()
+        activeTab?.view?.impl?.reload()
+    }
