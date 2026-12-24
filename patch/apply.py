@@ -48,6 +48,7 @@ shutil.copytree(OURS / "res", MAIN / "res")
 shutil.copytree(OURS / "java", MAIN / "java", dirs_exist_ok=True)
 shutil.copy(OURS / "AndroidManifest.xml", MAIN / "AndroidManifest.xml")
 shutil.copy(OURS / "build.gradle.kts", ANDROID / "build.gradle.kts")
+shutil.copy(OURS / "settings.gradle.kts", ANDROID / "settings.gradle.kts")
 shutil.copy(OURS / "proguard-rules.pro", ANDROID / "proguard-rules.pro")
 
 # --- Удаление данных одного сайта (в движке такой операции нет) ---
