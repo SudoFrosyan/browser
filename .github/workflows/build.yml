@@ -51,7 +51,7 @@ jobs:
           ref: ${{ env.ENGINE_REF }}
           path: engine
 
-      - name: Наложить изменения
+      - name: Поставить свою оболочку
         run: python3 patch/apply.py engine
 
       - name: Каталог сборки

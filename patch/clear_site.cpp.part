@@ -1,0 +1,26 @@
+static void clear_data_of_site(URL::URL const& url)
+{
+    auto& session = WebView::Application::default_session();
+    auto host = url.serialized_host().to_byte_string();
+    auto subdomain_suffix = ByteString::formatted(".{}", host);
+
+    // Cookies of the host, its subdomains and the domains it belongs to.
+    for (auto& cookie : session.cookie_jar->get_all_cookies()) {
+        auto domain = cookie.domain.to_byte_string();
+        if (domain != host && !domain.ends_with(subdomain_suffix)
+            && !(domain.contains('.') && host.ends_with(ByteString::formatted(".{}", domain))))
+            continue;
+        cookie.expiry_time = UnixDateTime::earliest();
+        session.cookie_jar->update_cookie(move(cookie));
+    }
+
+    auto storage_key = Web::StorageAPI::obtain_a_storage_key_for_non_storage_purposes(url.origin());
+    auto storage_key_string = storage_key.to_string();
+    session.storage_jar->clear_storage_key(Web::StorageAPI::StorageEndpointType::LocalStorage, storage_key_string);
+    if (auto& store = session.file_system_store)
+        store->clear_storage_key(storage_key_string);
+    WebView::IndexedDBRegistry::the().clear_site_data_of(session, storage_key_string);
+    session.service_worker_registry->clear_site_data_of(storage_key);
+    if (auto site = URL::Site::serialize_for_partitioning(url.origin()); site.has_value())
+        WebView::RequestServerManager::the().clear_cache_of_site(*site);
+}
