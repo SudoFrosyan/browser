@@ -22,6 +22,7 @@ jobs:
     env:
       CCACHE_DIR: ${{ github.workspace }}/ccache
       CCACHE_MAXSIZE: 4G
+      CCACHE_COMPILERCHECK: content
       CCACHE_BASEDIR: ${{ github.workspace }}/engine
 
     steps:
