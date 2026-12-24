@@ -90,8 +90,112 @@ Java_org_serenityos_ladybird_LadybirdActivity_nativeCancelDownload(JNIEnv*, jobj
 extern "C" JNIEXPORT void JNICALL
 Java_org_serenityos_ladybird_LadybirdActivity_nativeResumeDownload(""")
 
-# --- Причину отказа Hub пишем в logcat: warnln в приложении уходит в никуда ---
-replace(jni, 'warnln("Unable to start the Hub: {}", connection.error());',
-        'AK::set_debug_enabled(true);\n        dbgln("Unable to start the Hub: {}", connection.error());')
+# --- Android 11 и 12 убивают процесс за close_range() (seccomp, SIGSYS) ---
+process = ENGINE / "Libraries/LibCore/Process.cpp"
+replace(process, """static Optional<int> close_undeclared_descriptors(ReadonlySpan<int> declared_descriptors)
+{
+""", """static Optional<int> close_undeclared_descriptors(ReadonlySpan<int> declared_descriptors)
+{
+#if defined(AK_OS_ANDROID)
+    return close_undeclared_descriptors_one_by_one(declared_descriptors);
+#else
+""")
+replace(process, """            return close_undeclared_descriptors_one_by_one(declared_descriptors);
+        return error;
+    }
+    return {};
+}
+
+struct SpawnedChildContext {""", """            return close_undeclared_descriptors_one_by_one(declared_descriptors);
+        return error;
+    }
+    return {};
+#endif
+}
+
+struct SpawnedChildContext {""")
+
+launcher = MAIN / "cpp/IsolatedLauncher.cpp"
+replace(launcher, """    if (syscall(__NR_close_range, 0u, ~0u, CLOSE_RANGE_CLOEXEC) < 0) {
+        for (int fd = 0; fd < 4096; ++fd)
+            fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+""", """    for (int fd = 0; fd < 4096; ++fd)
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
+""")
+
+# Подстраховка для остальных вызовов, которых старый Android не знает: вместо убийства процесса вернуть ENOSYS
+# и записать номер вызова в ladybird.log. Песочница движка потом ставит свой обработчик поверх.
+format_cpp = ENGINE / "AK/Format.cpp"
+format_cpp.write_text(format_cpp.read_text() + r"""
+#if defined(AK_OS_ANDROID) && defined(__aarch64__)
+#    include <errno.h>
+#    include <signal.h>
+#    include <stdio.h>
+#    include <ucontext.h>
+#    include <unistd.h>
+
+static void refuse_trapped_system_call(int, siginfo_t* info, void* context)
+{
+    static_cast<ucontext_t*>(context)->uc_mcontext.regs[0] = static_cast<unsigned long long>(-ENOSYS);
+    char line[64];
+    auto length = snprintf(line, sizeof(line), "Android refused system call %d\n", info->si_syscall);
+    [[maybe_unused]] auto written = write(STDERR_FILENO, line, static_cast<size_t>(length));
+}
+
+__attribute__((constructor)) static void install_refused_system_call_handler()
+{
+    struct sigaction action {};
+    action.sa_sigaction = refuse_trapped_system_call;
+    action.sa_flags = SA_SIGINFO;
+    sigaction(SIGSYS, &action, nullptr);
+}
+#endif
+""")
+
+# --- Если Hub не запустился, причину пишем в ladybird.log: приложение покажет его на экране ---
+hub = MAIN / "cpp/HubConnection.cpp"
+replace(hub, "#include <sys/socket.h>\n", """#include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+""")
+replace(hub, "ErrorOr<NonnullRefPtr<HubConnection>> HubConnection::launch(", """static void log_start_failure(ByteString const& message)
+{
+    auto const* cache_directory = getenv("XDG_CACHE_HOME");
+    if (!cache_directory)
+        return;
+    auto path = ByteString::formatted("{}/ladybird.log", cache_directory);
+    int fd = open(path.characters(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return;
+    auto line = ByteString::formatted("{}\\n", message);
+    [[maybe_unused]] auto written = write(fd, line.characters(), line.length());
+    close(fd);
+}
+
+ErrorOr<NonnullRefPtr<HubConnection>> HubConnection::launch(""")
+replace(hub, """    if (process.is_error())
+        return process.release_error();
+""", """    if (process.is_error()) {
+        log_start_failure(ByteString::formatted("Unable to spawn the Hub: {}", process.error()));
+        return process.release_error();
+    }
+""")
+replace(hub, """    if (state.is_error())
+        return Error::from_string_literal("The Hub ended before it answered");
+""", """    if (state.is_error()) {
+        int status = 0;
+        pid_t waited = 0;
+        for (int attempt = 0; attempt < 20 && waited == 0; ++attempt) {
+            waited = waitpid(process.value().pid(), &status, WNOHANG);
+            if (waited == 0)
+                usleep(100000);
+        }
+        log_start_failure(ByteString::formatted("The Hub ended before it answered: waitpid {}, signal {}, exit code {}",
+            waited, status & 0x7f, (status >> 8) & 0xff));
+        return Error::from_string_literal("The Hub ended before it answered");
+    }
+""")
 
 print("Оболочка поставлена")
