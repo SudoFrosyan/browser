@@ -249,8 +249,9 @@ replace(anonymous_buffer, """        let address = unsafe {
         if address == libc::MAP_FAILED {
 """)
 
-# Binder нужен процессу отрисовки только для графических буферов GPU. При отрисовке на процессоре не трогаем его:
-# на Android 11 он обрывал процесс с "Binder driver could not be opened".
+# Графические буферы GPU на Android 11 обрывали процесс отрисовки с "Binder driver could not be opened", поэтому
+# при отрисовке на процессоре их не выделяем. Сам /dev/binder всё равно открываем до песочницы: он нужен системным
+# библиотекам дисплея, а после неё уже не откроется.
 compositor_sandbox = ENGINE / "Services/Compositor/SandboxLinux.cpp"
 replace(compositor_sandbox, """#include <Compositor/SandboxPolicy.h>
 """, """#include <Compositor/SandboxPolicy.h>
@@ -260,10 +261,9 @@ replace(compositor_sandbox, """#include <Compositor/SandboxPolicy.h>
 """)
 replace(compositor_sandbox, """    Sandbox::prepare_android_graphics_buffers();
     Sandbox::open_android_binder();
-""", """    if (Gfx::SkiaBackendContext::the_main_thread_context()) {
+""", """    if (Gfx::SkiaBackendContext::the_main_thread_context())
         Sandbox::prepare_android_graphics_buffers();
-        Sandbox::open_android_binder();
-    }
+    Sandbox::open_android_binder();
 """)
 
 print("Оболочка поставлена")
