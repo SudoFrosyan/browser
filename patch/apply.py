@@ -90,4 +90,8 @@ Java_org_serenityos_ladybird_LadybirdActivity_nativeCancelDownload(JNIEnv*, jobj
 extern "C" JNIEXPORT void JNICALL
 Java_org_serenityos_ladybird_LadybirdActivity_nativeResumeDownload(""")
 
+# --- Причину отказа Hub пишем в logcat: warnln в приложении уходит в никуда ---
+replace(jni, 'warnln("Unable to start the Hub: {}", connection.error());',
+        'AK::set_debug_enabled(true);\n        dbgln("Unable to start the Hub: {}", connection.error());')
+
 print("Оболочка поставлена")

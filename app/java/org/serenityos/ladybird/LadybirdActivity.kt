@@ -85,8 +85,7 @@ class LadybirdActivity : Activity() {
         if (!initNativeCode(
                 applicationInfo.nativeLibraryDir, resources.absolutePath, filesDir.absolutePath, cacheDir.absolutePath,
                 downloadDir.absolutePath, File(filesDir, "cacert.pem").absolutePath, "Ladybird", timer, isNight)) {
-            Toast.makeText(this, "Движок не запустился", Toast.LENGTH_LONG).show()
-            finish()
+            showStartFailure()
             return
         }
         started = true
@@ -158,6 +157,10 @@ class LadybirdActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+        if (!started) {
+            finish()
+            return
+        }
         val tab = active
         when {
             fullscreenTab != null -> leaveFullscreen(byUser = true)
@@ -166,6 +169,34 @@ class LadybirdActivity : Activity() {
             tab?.opener != null && tab.opener in tabs -> close(tab)
             else -> moveTaskToBack(true)
         }
+    }
+
+    /** Экран с причиной отказа: без root чужой logcat не прочитать, поэтому приложение показывает свой. */
+    private fun showStartFailure() {
+        val report = StringBuilder()
+        report.appendLine("${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}, Android ${android.os.Build.VERSION.RELEASE}")
+        report.appendLine("\n== ladybird.log")
+        report.appendLine(runCatching { File(cacheDir, "ladybird.log").readText().takeLast(6000) }.getOrElse { it.toString() })
+        report.appendLine("\n== библиотеки")
+        File(applicationInfo.nativeLibraryDir).listFiles()?.sortedBy { it.name }?.forEach { report.appendLine(it.name) }
+        report.appendLine("\n== logcat")
+        report.appendLine(runCatching {
+            Runtime.getRuntime().exec(arrayOf("logcat", "-d", "-t", "300")).inputStream.bufferedReader().readText().takeLast(20000)
+        }.getOrElse { it.toString() })
+
+        val text = TextView(this).apply {
+            this.text = report
+            textSize = 11f
+            setTextIsSelectable(true)
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Движок не запустился")
+            .setView(android.widget.ScrollView(this).apply { addView(text) })
+            .setPositiveButton("Скопировать") { _, _ -> copy(report.toString()) }
+            .setNegativeButton("Закрыть", null)
+            .setOnDismissListener { finish() }
+            .show()
     }
 
     // ---------------------------------------------------------------- интерфейс
