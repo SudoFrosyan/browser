@@ -14,6 +14,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
@@ -881,6 +882,9 @@ class LadybirdActivity : Activity() {
         nativeSetEnvironment("LADYBIRD_FORBID_NEW_EXECUTABLE_MEMORY", "1")
         nativeSetEnvironment("LIBWASM_JIT", "off")
         nativeSetEnvironment("LIBJS_JIT", "off")
+        // На Android 11 и старше процесс отрисовки через GPU падает, поэтому там рисуем на процессоре.
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.R)
+            nativeSetEnvironment("LADYBIRD_FORCE_CPU_PAINTING", "1")
         // Временно, пока движок падает: подробный лог всех его процессов в ladybird.log.
         nativeSetEnvironment("LADYBIRD_DEBUG_LOG", "1")
     }

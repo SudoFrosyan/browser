@@ -206,4 +206,64 @@ replace(format_cpp, "    __android_log_write(ANDROID_LOG_DEBUG, s_log_tag_name, 
 replace(format_cpp, "#    include <android/log.h>\n#    include <stdlib.h>\n",
         "#    include <android/log.h>\n#    include <stdlib.h>\n#    include <unistd.h>\n")
 
+# Ядра до Linux 6.7 (на Android 11 это 4.14) не дают отобразить запечатанную от записи память как MAP_SHARED,
+# даже только на чтение: каталог шрифтов не читался, и страница падала. Для чтения годится MAP_PRIVATE.
+anonymous_buffer = ENGINE / "Libraries/LibCore/Rust/src/anonymous_buffer.rs"
+replace(anonymous_buffer, """        let address = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                protection,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if address == libc::MAP_FAILED {
+""", """        let mut address = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                protection,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if address == libc::MAP_FAILED
+            && matches!(access, Access::ReadOnly)
+            && io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        {
+            // SAFETY: This maps the same open file, privately and for reading only.
+            address = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    size,
+                    protection,
+                    libc::MAP_PRIVATE,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+        }
+        if address == libc::MAP_FAILED {
+""")
+
+# Binder нужен процессу отрисовки только для графических буферов GPU. При отрисовке на процессоре не трогаем его:
+# на Android 11 он обрывал процесс с "Binder driver could not be opened".
+compositor_sandbox = ENGINE / "Services/Compositor/SandboxLinux.cpp"
+replace(compositor_sandbox, """#include <Compositor/SandboxPolicy.h>
+""", """#include <Compositor/SandboxPolicy.h>
+#if defined(AK_OS_ANDROID)
+#    include <Compositor/SkiaBackendContext.h>
+#endif
+""")
+replace(compositor_sandbox, """    Sandbox::prepare_android_graphics_buffers();
+    Sandbox::open_android_binder();
+""", """    if (Gfx::SkiaBackendContext::the_main_thread_context()) {
+        Sandbox::prepare_android_graphics_buffers();
+        Sandbox::open_android_binder();
+    }
+""")
+
 print("Оболочка поставлена")
