@@ -420,7 +420,7 @@ class LadybirdActivity : Activity() {
         val url = Search.resolve(text.take(2000)) ?: return
         if (Store.isWeb(url))
             openInNewTab(url)
-        intent.action = Intent.ACTION_MAIN
+        intent?.setAction(Intent.ACTION_MAIN)
     }
 
     // ---------------------------------------------------------------- меню, история, удаление
