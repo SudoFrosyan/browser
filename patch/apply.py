@@ -198,4 +198,12 @@ replace(hub, """    if (state.is_error())
     }
 """)
 
+# --- Отладочные сообщения движка — ещё и в ladybird.log: не на всех телефонах есть logcat ---
+replace(format_cpp, "    __android_log_write(ANDROID_LOG_DEBUG, s_log_tag_name, string.characters_without_null_termination());\n",
+        "    __android_log_write(ANDROID_LOG_DEBUG, s_log_tag_name, string.characters_without_null_termination());\n"
+        "    [[maybe_unused]] auto rc = ::write(STDERR_FILENO, string.characters_without_null_termination(), string.length() - 1);\n")
+
+replace(format_cpp, "#    include <android/log.h>\n#    include <stdlib.h>\n",
+        "#    include <android/log.h>\n#    include <stdlib.h>\n#    include <unistd.h>\n")
+
 print("Оболочка поставлена")

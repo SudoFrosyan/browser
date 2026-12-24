@@ -85,7 +85,7 @@ class LadybirdActivity : Activity() {
         if (!initNativeCode(
                 applicationInfo.nativeLibraryDir, resources.absolutePath, filesDir.absolutePath, cacheDir.absolutePath,
                 downloadDir.absolutePath, File(filesDir, "cacert.pem").absolutePath, "Ladybird", timer, isNight)) {
-            showStartFailure()
+            showReport("Движок не запустился", finishAfter = true)
             return
         }
         started = true
@@ -171,18 +171,23 @@ class LadybirdActivity : Activity() {
         }
     }
 
-    /** Экран с причиной отказа: без root чужой logcat не прочитать, поэтому приложение показывает свой. */
-    private fun showStartFailure() {
+    /** Отчёт о неполадке: без root чужие логи не прочитать, поэтому приложение показывает свои. */
+    private fun showReport(title: String, finishAfter: Boolean = false) {
         val report = StringBuilder()
         report.appendLine("${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}, Android ${android.os.Build.VERSION.RELEASE}")
+
+        // Отчёты о падениях, которые пишет сам движок: сначала самые свежие.
+        val crashes = listOf(filesDir, cacheDir).asSequence()
+            .flatMap { it.walkTopDown() }
+            .filter { it.isFile && it.path.contains("CrashReports") }
+            .sortedByDescending { it.lastModified() }
+            .take(2)
+        for (file in crashes) {
+            report.appendLine("\n== ${file.name}")
+            report.appendLine(runCatching { file.readText().take(5000) }.getOrElse { it.toString() })
+        }
         report.appendLine("\n== ladybird.log")
-        report.appendLine(runCatching { File(cacheDir, "ladybird.log").readText().takeLast(6000) }.getOrElse { it.toString() })
-        report.appendLine("\n== библиотеки")
-        File(applicationInfo.nativeLibraryDir).listFiles()?.sortedBy { it.name }?.forEach { report.appendLine(it.name) }
-        report.appendLine("\n== logcat")
-        report.appendLine(runCatching {
-            Runtime.getRuntime().exec(arrayOf("logcat", "-d", "-t", "300")).inputStream.bufferedReader().readText().takeLast(20000)
-        }.getOrElse { it.toString() })
+        report.appendLine(runCatching { File(cacheDir, "ladybird.log").tail(20000) }.getOrElse { it.toString() })
 
         val text = TextView(this).apply {
             this.text = report
@@ -191,12 +196,21 @@ class LadybirdActivity : Activity() {
             setPadding(dp(16), dp(8), dp(16), dp(8))
         }
         AlertDialog.Builder(this)
-            .setTitle("Движок не запустился")
+            .setTitle(title)
             .setView(android.widget.ScrollView(this).apply { addView(text) })
             .setPositiveButton("Скопировать") { _, _ -> copy(report.toString()) }
             .setNegativeButton("Закрыть", null)
-            .setOnDismissListener { finish() }
+            .setOnDismissListener { if (finishAfter) finish() }
             .show()
+    }
+
+    /** Конец файла, не читая целиком: подробный лог бывает большим. */
+    private fun File.tail(bytes: Int): String = java.io.RandomAccessFile(this, "r").use { input ->
+        val start = (input.length() - bytes).coerceAtLeast(0)
+        val data = ByteArray((input.length() - start).toInt())
+        input.seek(start)
+        input.readFully(data)
+        String(data)
     }
 
     // ---------------------------------------------------------------- интерфейс
@@ -461,10 +475,12 @@ class LadybirdActivity : Activity() {
         popup.menu.add(0, 1, 0, "История")
         popup.menu.add(0, 2, 1, "Загрузки")
         popup.menu.add(0, 3, 2, "Удалить данные")
+        popup.menu.add(0, 4, 3, "Лог движка")
         popup.setOnMenuItemClickListener {
             when (it.itemId) {
                 1 -> showHistory()
                 2 -> showDownloads()
+                4 -> showReport("Лог движка")
                 else -> showDeleteData()
             }
             true
@@ -865,6 +881,8 @@ class LadybirdActivity : Activity() {
         nativeSetEnvironment("LADYBIRD_FORBID_NEW_EXECUTABLE_MEMORY", "1")
         nativeSetEnvironment("LIBWASM_JIT", "off")
         nativeSetEnvironment("LIBJS_JIT", "off")
+        // Временно, пока движок падает: подробный лог всех его процессов в ladybird.log.
+        nativeSetEnvironment("LADYBIRD_DEBUG_LOG", "1")
     }
 
     /** Распаковывает ресурсы движка из APK после установки или обновления. */
