@@ -5,6 +5,9 @@
 
 package org.serenityos.ladybird
 
+import android.graphics.Bitmap
+import android.content.pm.PackageManager
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.DatePickerDialog
@@ -39,6 +42,8 @@ import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
+import java.security.SecureRandom
 import java.io.File
 import java.util.zip.ZipFile
 
@@ -76,6 +81,7 @@ class LadybirdActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        current = this
         val resources = File(filesDir, "Lagom")
         unpackResources(resources)
         SystemCertificates.waitForRefresh()
@@ -115,7 +121,7 @@ class LadybirdActivity : Activity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (started)
+        if (started && sharedNotifications?.handleClick(intent) != true)
             openFromIntent(intent)
     }
 
@@ -123,6 +129,9 @@ class LadybirdActivity : Activity() {
         super.onResume()
         if (started)
             active?.view?.impl?.takeIf { it.isInitialized }?.setVisible(true)
+        // Пока нас не было, доступ к местоположению могли поменять в настройках Android.
+        if (started)
+            sharedGeolocation?.refresh()
     }
 
     override fun onPause() {
@@ -144,6 +153,9 @@ class LadybirdActivity : Activity() {
     }
 
     override fun onDestroy() {
+        permissionPrompts.keys.toList().forEach { cancelPermissionPrompt(it) }
+        if (current === this)
+            current = null
         if (started) {
             tabList?.dismiss()
             tabs.forEach { it.close() }
@@ -488,6 +500,7 @@ class LadybirdActivity : Activity() {
             "История" to ::showHistory,
             "Загрузки" to ::showDownloads,
             "Расширения" to ::showExtensions,
+            "Разрешения сайтов" to ::showSitePermissions,
             "Удалить данные" to ::showDeleteData,
             "Настройки" to ::showSettings,
             "Лог движка" to { showReport("Лог движка") },
@@ -514,6 +527,7 @@ class LadybirdActivity : Activity() {
         val gpuWarning = if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.R) " На этом Android GPU может давать серый экран." else ""
         screen = listScreen("Настройки", {
             listOfNotNull(
+                Row("Приватность и отпечаток", "Шум в canvas, WebGL и звуке, WebRTC, свои значения", open = ::showPrivacy, remove = null),
                 Row("Отрисовка: ${if (settings.cpuPainting) "процессор" else "GPU"}", "Нажми, чтобы сменить.$gpuWarning", open = {
                     settings.cpuPainting = !settings.cpuPainting
                     screen?.dismiss()
@@ -544,6 +558,69 @@ class LadybirdActivity : Activity() {
                 },
             )
         }, "Перезапустить и применить", ::restart)
+    }
+
+    private fun showPrivacy() {
+        var screen: Dialog? = null
+        fun reopen() {
+            screen?.dismiss()
+            showPrivacy()
+        }
+        fun toggle(title: String, on: Boolean, about: String, change: () -> Unit) =
+            Row("$title: ${if (on) "вкл" else "выкл"}", about, open = {
+                change()
+                reopen()
+            }, remove = null)
+        screen = listScreen("Приватность", {
+            listOf(
+                toggle("Шум в canvas", settings.noiseCanvas, "Незаметно меняет пиксели, которые читает сайт") {
+                    settings.noiseCanvas = !settings.noiseCanvas
+                },
+                toggle("Шум в WebGL", settings.noiseWebgl, "То же для 3D-картинки") {
+                    settings.noiseWebgl = !settings.noiseWebgl
+                },
+                toggle("Шум в звуке", settings.noiseAudio, "Неслышимо меняет отпечаток аудио") {
+                    settings.noiseAudio = !settings.noiseAudio
+                },
+                toggle("Скрыть видеочип", settings.hideGpu, "Вместо модели GPU сайт получает общее название") {
+                    settings.hideGpu = !settings.hideGpu
+                },
+                Row("WebRTC: ${settings.webrtc.title}", settings.webrtc.about, open = {
+                    settings.webrtc = WebRtc.entries[(settings.webrtc.ordinal + 1) % WebRtc.entries.size]
+                    reopen()
+                }, remove = null),
+            ) + Fingerprint.entries.map { field ->
+                val value = settings.fingerprint(field)
+                Row("${field.title}: ${if (value.isEmpty()) "настоящее" else "своё"}", value.ifEmpty { "Нажми, чтобы задать" },
+                    open = { editFingerprint(field, ::reopen) }, remove = null)
+            }
+        }, "Перезапустить и применить", ::restart)
+    }
+
+    private fun editFingerprint(field: Fingerprint, changed: () -> Unit) {
+        val input = EditText(this).apply {
+            setText(settings.fingerprint(field))
+            hint = field.example
+            isSingleLine = true
+        }
+        AlertDialog.Builder(this)
+            .setTitle(field.title)
+            .setView(input)
+            .setPositiveButton("Сохранить") { _, _ ->
+                val value = input.text.toString().trim()
+                if (value.isEmpty() || field.accepts(value)) {
+                    settings.setFingerprint(field, value)
+                    changed()
+                } else {
+                    Toast.makeText(this, "Не подходит. Пример: ${field.example}", Toast.LENGTH_LONG).show()
+                }
+            }
+            .setNeutralButton("Настоящее") { _, _ ->
+                settings.setFingerprint(field, "")
+                changed()
+            }
+            .setNegativeButton("Отмена", null)
+            .show()
     }
 
     /** Переменные окружения движок читает один раз, поэтому нужен новый процесс. */
@@ -725,12 +802,15 @@ class LadybirdActivity : Activity() {
         }
         // Отдельной операции в протоколе нет: patch/apply.py ловит это имя в C++.
         origins.forEach { nativeSetSitePermissionDecision(it, "clear-site-data", "") }
+        sitePermissionDecisions().filter { Store.siteOf(it.origin) == site }
+            .forEach { nativeSetSitePermissionDecision(it.origin, it.permission, "") }
         store.forget { matches(it.url) }
         tabs.filter { matches(it.url) }.forEach { it.view?.impl?.reload() }
     }
 
     private fun deleteEverything() {
         nativeClearBrowsingData(0L, true, true, true)
+        sitePermissionDecisions().forEach { nativeSetSitePermissionDecision(it.origin, it.permission, "") }
         store.forget { true }
         active?.view?.impl?.reload()
     }
@@ -988,12 +1068,20 @@ class LadybirdActivity : Activity() {
             // Без этого движок при каждом запуске стирает сессионные куки и сайты разлогинивают.
             .put("restorePreviousSession", true)
             .put("globalPrivacyControl", true)
+            // Движок хранит языки сам, поэтому без своего значения отправляем системные, иначе останутся старые.
+            .put("languages", JSONArray(browserLanguages()))
             .put("contentBlockers", blockers)
             .put("backgroundNetworking", background(false))
             .toString())
         // Движок ищет списки для скачивания, когда обновления включаются.
         nativeUpdateSettings(JSONObject().put("backgroundNetworking", background(true)).toString())
     }
+
+    private fun browserLanguages(): List<String> =
+        settings.fingerprint(Fingerprint.LANGUAGES).split(',').map { it.trim() }.filter { it.isNotEmpty() }.ifEmpty {
+            val system = Locale.getDefault()
+            listOf(system.toLanguageTag(), system.language).distinct()
+        }
 
     /** Защиты, с которыми стартуют процессы движка. Задаются до его запуска. */
     private fun setUpEnvironment() {
@@ -1013,6 +1101,22 @@ class LadybirdActivity : Activity() {
         nativeSetEnvironment("LADYBIRD_DEBUG_LOG", if (settings.debugLog) "1" else null)
         nativeSetEnvironment("LADYBIRD_DISABLE_AV1", if (settings.av1) null else "1")
         nativeSetEnvironment("LADYBIRD_DEVTOOLS", if (settings.devTools) "1" else null)
+
+        // Зерно шума новое при каждом запуске.
+        val random = SecureRandom()
+        fun seed(on: Boolean) = if (on) (random.nextLong() ushr 1).toString() else null
+        nativeSetEnvironment("LADYBIRD_NOISE_CANVAS", seed(settings.noiseCanvas))
+        nativeSetEnvironment("LADYBIRD_NOISE_WEBGL", seed(settings.noiseWebgl))
+        nativeSetEnvironment("LADYBIRD_NOISE_AUDIO", seed(settings.noiseAudio))
+        nativeSetEnvironment("LADYBIRD_WEBRTC_HIDE_IP", if (settings.webrtc == WebRtc.HIDE_IP) "1" else null)
+        nativeSetEnvironment("LADYBIRD_DISABLE_WEBRTC", if (settings.webrtc == WebRtc.OFF) "1" else null)
+        fun own(field: Fingerprint) = settings.fingerprint(field).ifEmpty { null }
+        nativeSetEnvironment("LADYBIRD_USER_AGENT", own(Fingerprint.USER_AGENT))
+        nativeSetEnvironment("LADYBIRD_TIMEZONE", own(Fingerprint.TIMEZONE))
+        nativeSetEnvironment("LADYBIRD_CORES", own(Fingerprint.CORES))
+        nativeSetEnvironment("LADYBIRD_SCREEN", own(Fingerprint.SCREEN))
+        nativeSetEnvironment("LADYBIRD_GL_VENDOR", own(Fingerprint.GL_VENDOR) ?: if (settings.hideGpu) "WebKit" else null)
+        nativeSetEnvironment("LADYBIRD_GL_RENDERER", own(Fingerprint.GL_RENDERER) ?: if (settings.hideGpu) "WebKit WebGL" else null)
     }
 
     /** Распаковывает ресурсы движка из APK после установки или обновления. */
@@ -1167,22 +1271,199 @@ class LadybirdActivity : Activity() {
             .show()
     }
 
-    // Не поддерживается: камера, микрофон, геолокация, уведомления, passkeys, перевод.
+    // ---------------------------------------------------------------- разрешения сайтов
 
-    private fun locationAuthorization(): Int = DENIED
+    private val permissionPrompts = HashMap<Tab, AlertDialog>()
+    private var androidRequest: ((Boolean) -> Unit)? = null
+    private val waitingAndroidRequests = ArrayDeque<Pair<Array<String>, (Boolean) -> Unit>>()
 
-    private fun onGeolocationRequest(kind: Int, id: Long) {
-        // 1 — разовый запрос позиции, 3 — слежение.
-        if (kind == 1 || kind == 3)
-            nativeGeolocationError(id, 0, "Geolocation is not supported")
+    fun askPermission(tab: Tab, answerId: Long, permission: Int, origin: String, systemDenied: Boolean) {
+        // Фоновая вкладка не должна выдавать свой вопрос за вопрос той, что на экране.
+        if (tab !== active) {
+            tab.view?.impl?.answerPermissionRequest(answerId, WebViewImplementation.PROMPT_DISMISSED)
+            return
+        }
+        val site = Store.siteOf(origin) ?: origin
+        val what = when (permission) {
+            WebViewImplementation.PERMISSION_CAMERA -> "камеру"
+            WebViewImplementation.PERMISSION_GEOLOCATION -> "местоположение"
+            WebViewImplementation.PERMISSION_MICROPHONE -> "микрофон"
+            else -> "уведомления"
+        }
+        var outcome = WebViewImplementation.PROMPT_DISMISSED
+        val builder = AlertDialog.Builder(this).setTitle(site)
+        if (systemDenied) {
+            builder.setMessage("Сайту нужен доступ ($what), но приложению он запрещён в настройках Android.")
+                .setPositiveButton("Настройки") { _, _ -> openAppSettings() }
+                .setNegativeButton("Закрыть", null)
+        } else {
+            builder.setMessage("Разрешить сайту $what?")
+                .setPositiveButton("Разрешить") { _, _ -> outcome = WebViewImplementation.PROMPT_ALLOW_ALWAYS }
+                .setNegativeButton("Запретить") { _, _ -> outcome = WebViewImplementation.PROMPT_BLOCK }
+            if (permission != WebViewImplementation.PERMISSION_NOTIFICATIONS)
+                builder.setNeutralButton("Только сейчас") { _, _ -> outcome = WebViewImplementation.PROMPT_ALLOW_ONCE }
+        }
+        val dialog = builder.create()
+        dialog.setOnDismissListener {
+            permissionPrompts.remove(tab, dialog)
+            val allowed = outcome == WebViewImplementation.PROMPT_ALLOW_ALWAYS || outcome == WebViewImplementation.PROMPT_ALLOW_ONCE
+            if (!allowed) {
+                tab.view?.impl?.answerPermissionRequest(answerId, outcome)
+            } else {
+                // Местоположение и микрофон у Android спрашиваются, когда сайт ими впервые воспользуется.
+                val needed = when {
+                    permission == WebViewImplementation.PERMISSION_CAMERA -> arrayOf(Manifest.permission.CAMERA)
+                    permission == WebViewImplementation.PERMISSION_NOTIFICATIONS && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ->
+                        arrayOf(Manifest.permission.POST_NOTIFICATIONS)
+                    else -> emptyArray()
+                }
+                withAndroidPermission(needed) { granted ->
+                    tab.view?.impl?.answerPermissionRequest(answerId, if (granted) outcome else WebViewImplementation.PROMPT_DISMISSED)
+                }
+            }
+        }
+        permissionPrompts[tab] = dialog
+        dialog.show()
+        // Чтобы страница не подставила вопрос под палец в момент нажатия.
+        val buttons = listOfNotNull(dialog.getButton(AlertDialog.BUTTON_POSITIVE), dialog.getButton(AlertDialog.BUTTON_NEUTRAL))
+        buttons.forEach { it.isEnabled = false }
+        content.postDelayed({ buttons.forEach { it.isEnabled = true } }, 600)
     }
 
-    private fun captureAuthorization(device: Int): Int = DENIED
+    fun cancelPermissionPrompt(tab: Tab) {
+        val dialog = permissionPrompts.remove(tab) ?: return
+        dialog.setOnDismissListener(null)
+        dialog.dismiss()
+    }
+
+    private fun openAppSettings() {
+        runCatching {
+            startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
+        }
+    }
+
+    private fun withAndroidPermission(permissions: Array<String>, then: (Boolean) -> Unit) {
+        if (permissions.isEmpty() || permissions.any { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }) {
+            then(true)
+            return
+        }
+        if (androidRequest != null) {
+            waitingAndroidRequests.addLast(permissions to then)
+            return
+        }
+        androidRequest = then
+        requestPermissions(permissions, ASK_ANDROID)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != ASK_ANDROID)
+            return
+        val then = androidRequest ?: return
+        androidRequest = null
+        then(grantResults.any { it == PackageManager.PERMISSION_GRANTED })
+        waitingAndroidRequests.removeFirstOrNull()?.let { (next, callback) -> withAndroidPermission(next, callback) }
+    }
+
+    private val geolocation: Geolocation
+        get() = sharedGeolocation ?: Geolocation(applicationContext, object : Geolocation.Callbacks {
+            override fun onAuthorizationChanged(authorization: Int) {
+                current?.nativeGeolocationAuthorizationChanged(authorization)
+            }
+
+            override fun onPosition(id: Long, values: DoubleArray) {
+                current?.nativeGeolocationPosition(id, values)
+            }
+
+            override fun onError(id: Long, type: Int, message: String) {
+                current?.nativeGeolocationError(id, type, message)
+            }
+
+            override fun requestPermission(): Boolean {
+                val activity = current ?: return false
+                activity.withAndroidPermission(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)) {
+                    sharedGeolocation?.onPermissionResult(it)
+                }
+                return true
+            }
+        }).also { sharedGeolocation = it }
+
+    private fun locationAuthorization(): Int = geolocation.authorization
+
+    /** Один из Geolocation.REQUEST_*. */
+    private fun onGeolocationRequest(kind: Int, id: Long) {
+        when (kind) {
+            Geolocation.REQUEST_START -> geolocation.start()
+            Geolocation.REQUEST_POSITION -> geolocation.requestPosition(id)
+            Geolocation.REQUEST_CANCEL_POSITION -> geolocation.cancelPositionRequest(id)
+            Geolocation.REQUEST_WATCH -> geolocation.startWatching(id)
+            Geolocation.REQUEST_STOP_WATCHING -> geolocation.stopWatching(id)
+        }
+    }
+
+    /** Устройство 0 — микрофон, 1 — камера. Ответ: 0 ещё не спрашивали, 1 можно, 2 нельзя. */
+    private fun captureAuthorization(device: Int): Int = when {
+        checkSelfPermission(capturePermission(device)) == PackageManager.PERMISSION_GRANTED -> 1
+        captureDenied[device] -> DENIED
+        else -> 0
+    }
+
+    private fun capturePermission(device: Int) = if (device == 1) Manifest.permission.CAMERA else Manifest.permission.RECORD_AUDIO
 
     private fun onCaptureAuthorizationRequest(device: Int) {
-        nativeCaptureAuthorizationChanged(device, DENIED)
+        withAndroidPermission(arrayOf(capturePermission(device))) { granted ->
+            if (!granted)
+                captureDenied[device] = true
+            nativeCaptureAuthorizationChanged(device, captureAuthorization(device))
+        }
     }
 
+    private val notifications: SiteNotifications
+        get() = sharedNotifications ?: SiteNotifications(applicationContext) { id, event ->
+            current?.nativeNotificationEvent(id, event)
+        }.also { sharedNotifications = it }
+
+    private fun onShowNotification(id: Long, replaces: Long, title: String, body: String, attribution: String, silent: Int,
+        renotify: Boolean, pixels: IntArray?, width: Int, height: Int) {
+        val icon = pixels?.let { Bitmap.createBitmap(it, width, height, Bitmap.Config.ARGB_8888) }
+        notifications.show(id, replaces, title, body, attribution, silent == 1, renotify, icon)
+    }
+
+    private fun onCloseNotification(id: Long) = notifications.close(id)
+
+    private class Decision(val origin: String, val permission: String, val value: String)
+
+    private fun sitePermissionDecisions(): List<Decision> = runCatching {
+        val array = JSONArray(nativeSitePermissionDecisions())
+        (0 until array.length()).map { index ->
+            val entry = array.getJSONObject(index)
+            Decision(entry.getString("origin"), entry.getString("permission"), entry.getString("decision"))
+        }
+    }.getOrDefault(emptyList())
+
+    private fun showSitePermissions() {
+        var screen: Dialog? = null
+        screen = listScreen("Разрешения сайтов", {
+            sitePermissionDecisions().sortedBy { it.origin }.map { decision ->
+                val name = when (decision.permission) {
+                    "camera" -> "Камера"
+                    "microphone" -> "Микрофон"
+                    "geolocation" -> "Местоположение"
+                    "notifications" -> "Уведомления"
+                    else -> decision.permission
+                }
+                val state = if (decision.value == "block") "запрещено" else "разрешено"
+                Row(decision.origin.substringAfter("://"), "$name: $state. Нажми, чтобы поменять", open = {
+                    screen?.dismiss()
+                    val next = if (decision.value == "block") "allow" else "block"
+                    nativeSetSitePermissionDecision(decision.origin, decision.permission, next)
+                    showSitePermissions()
+                }, remove = { nativeSetSitePermissionDecision(decision.origin, decision.permission, "") })
+            }
+        })
+    }
+
+    // Passkeys и перевод не поддерживаются.
     private fun onPasskeyVerifyUser(verificationId: Long, action: String) {
         nativePasskeyUserVerified(verificationId, false)
     }
@@ -1195,9 +1476,6 @@ class LadybirdActivity : Activity() {
     private fun onMediaSessionChanged(hasSession: Boolean, title: String?, artist: String?, album: String?, artwork: IntArray?,
         artworkWidth: Int, artworkHeight: Int, playing: Boolean, durationMs: Long, positionMs: Long, rate: Float, actions: Int) {}
     private fun onUpgradedToHttps(host: String, isPrivate: Boolean) {}
-    private fun onShowNotification(id: Long, replaces: Long, title: String, body: String, attribution: String, silent: Int,
-        renotify: Boolean, pixels: IntArray?, width: Int, height: Int) {}
-    private fun onCloseNotification(id: Long) {}
     private fun onMakeDefaultBrowserRequest() {}
     private fun onExtensionActionsChanged(ids: Array<String>, names: Array<String>, badges: Array<String>, enabled: BooleanArray,
         hasOptions: BooleanArray, runsInIncognito: BooleanArray, icons: Array<Any?>, widths: IntArray, heights: IntArray,
@@ -1295,6 +1573,10 @@ class LadybirdActivity : Activity() {
     private external fun setDarkMode(dark: Boolean)
     private external fun nativeUpdateSettings(changes: String)
     private external fun nativeSetSitePermissionDecision(origin: String, permission: String, decision: String)
+    private external fun nativeSitePermissionDecisions(): String
+    private external fun nativeGeolocationAuthorizationChanged(authorization: Int)
+    private external fun nativeGeolocationPosition(id: Long, values: DoubleArray)
+    private external fun nativeNotificationEvent(id: Long, event: Int)
     private external fun nativeClearBrowsingData(sinceMilliseconds: Long, history: Boolean, cachedFiles: Boolean, siteData: Boolean)
     private external fun nativePauseAllMedia(resumeLater: Boolean)
     private external fun nativeResumeDownload(id: Long)
@@ -1305,6 +1587,7 @@ class LadybirdActivity : Activity() {
     companion object {
         private const val PICK_FILES = 1
         private const val PICK_EXTENSION = 2
+        private const val ASK_ANDROID = 3
         private const val WINDOW_REQUEST_ACTIVATE_TAB = 1
         private const val DENIED = 2
 
@@ -1316,6 +1599,12 @@ class LadybirdActivity : Activity() {
         private val timer = TimerExecutorService()
         private var isolated: IsolatedHelperService.Pool? = null
         private var environmentReady = false
+
+        // Движок отвечает и после пересоздания активности, поэтому ответы идут в нынешнюю.
+        private var current: LadybirdActivity? = null
+        private var sharedGeolocation: Geolocation? = null
+        private var sharedNotifications: SiteNotifications? = null
+        private val captureDenied = BooleanArray(2)
 
         // Без @JvmStatic: C++ ждёт имя с Companion.
         private external fun nativeSetEnvironment(name: String, value: String?)

@@ -147,12 +147,10 @@ class Tab(
     override fun onRequestDatePicker(type: String, value: String, minimum: String, maximum: String) =
         browser.pageDate(this, type, value)
 
-    // Камера, микрофон, геолокация и уведомления не поддерживаются.
-    override fun onRequestPermission(answerId: Long, permission: Int, origin: String, systemDenied: Boolean) {
-        view?.impl?.answerPermissionRequest(answerId, WebViewImplementation.PROMPT_DISMISSED)
-    }
+    override fun onRequestPermission(answerId: Long, permission: Int, origin: String, systemDenied: Boolean) =
+        browser.askPermission(this, answerId, permission, origin, systemDenied)
 
-    override fun onCancelPermissionPrompt() {}
+    override fun onCancelPermissionPrompt() = browser.cancelPermissionPrompt(this)
 
     override fun onRequestPasskeyChoice(answerId: Long, kind: Int, rpId: String, options: Array<String>) {
         view?.impl?.answerPasskeyChoice(answerId, -1)
