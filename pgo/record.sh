@@ -9,7 +9,7 @@ git config --global --add safe.directory '*'
 
 # Тот же clang 21, что и в Android NDK r29: иначе профиль подойдёт заметно хуже.
 apt-get update
-apt-get install -y --no-install-recommends clang-21 lld-21 llvm-21
+apt-get install -y --no-install-recommends clang-21 lld-21 llvm-21 libclang-rt-21-dev
 
 cd "$ENGINE"
 # Движок требует, чтобы rustc и clang были на одном LLVM. Счётчики пишем только для C++, поэтому это не нужно.
