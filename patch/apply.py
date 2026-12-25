@@ -206,6 +206,18 @@ replace(format_cpp, "    __android_log_write(ANDROID_LOG_DEBUG, s_log_tag_name, 
 replace(format_cpp, "#    include <android/log.h>\n#    include <stdlib.h>\n",
         "#    include <android/log.h>\n#    include <stdlib.h>\n#    include <unistd.h>\n")
 
+# Сервер Firefox DevTools включается из настроек приложения.
+replace(hub, """        arguments.append("--force-cpu-painting"sv);
+""", """        arguments.append("--force-cpu-painting"sv);
+    if (getenv("LADYBIRD_DEVTOOLS"))
+        arguments.append("--devtools"sv);
+""")
+
+# Куки пишутся на диск раз в 30 секунд: если Android убьёт приложение раньше, вход на сайт пропадёт.
+cookie_jar = ENGINE / "Libraries/LibWebView/CookieJar.cpp"
+replace(cookie_jar, "DATABASE_SYNCHRONIZATION_TIMER = AK::Duration::from_seconds(30);",
+        "DATABASE_SYNCHRONIZATION_TIMER = AK::Duration::from_seconds(5);")
+
 # Ядра до Linux 6.7 (на Android 11 это 4.14) не дают отобразить запечатанную от записи память как MAP_SHARED,
 # даже только на чтение: каталог шрифтов не читался, и страница падала. Для чтения годится MAP_PRIVATE.
 anonymous_buffer = ENGINE / "Libraries/LibCore/Rust/src/anonymous_buffer.rs"
@@ -249,9 +261,10 @@ replace(anonymous_buffer, """        let address = unsafe {
         if address == libc::MAP_FAILED {
 """)
 
-# Графические буферы GPU на Android 11 обрывали процесс отрисовки с "Binder driver could not be opened", поэтому
-# при отрисовке на процессоре их не выделяем. Сам /dev/binder всё равно открываем до песочницы: он нужен системным
-# библиотекам дисплея, а после неё уже не откроется.
+# Отрисовка через GPU на Android 11 обрывала процесс с "Binder driver could not be opened": после песочницы
+# Binder уже не открыть. Судя по всему, драйвер открывает его только на первом настоящем графическом буфере, поэтому
+# такой буфер создаём и рисуем в него ещё до песочницы. При отрисовке на процессоре буферы не нужны вовсе.
+# Сам /dev/binder открываем всегда: он нужен системным библиотекам дисплея.
 compositor_sandbox = ENGINE / "Services/Compositor/SandboxLinux.cpp"
 replace(compositor_sandbox, """#include <Compositor/SandboxPolicy.h>
 """, """#include <Compositor/SandboxPolicy.h>
@@ -259,11 +272,91 @@ replace(compositor_sandbox, """#include <Compositor/SandboxPolicy.h>
 #    include <Compositor/SkiaBackendContext.h>
 #endif
 """)
+replace(compositor_sandbox, """namespace Compositor {
+""", """namespace Compositor {
+
+#if defined(AK_OS_ANDROID)
+void warm_up_gpu_before_sandbox(RefPtr<Gfx::SkiaBackendContext> const&);
+#endif
+""")
 replace(compositor_sandbox, """    Sandbox::prepare_android_graphics_buffers();
     Sandbox::open_android_binder();
-""", """    if (Gfx::SkiaBackendContext::the_main_thread_context())
+""", """    if (auto context = Gfx::SkiaBackendContext::the_main_thread_context()) {
         Sandbox::prepare_android_graphics_buffers();
+        warm_up_gpu_before_sandbox(context);
+    }
     Sandbox::open_android_binder();
+""")
+
+backing_header = ENGINE / "Services/Compositor/BackingStoreFactory.h"
+replace(backing_header, """bool shared_image_buffer_is_in_use(Gfx::SharedImageBuffer const&);
+""", """bool shared_image_buffer_is_in_use(Gfx::SharedImageBuffer const&);
+
+#if defined(AK_OS_ANDROID)
+void warm_up_gpu_before_sandbox(RefPtr<Gfx::SkiaBackendContext> const&);
+#endif
+""")
+backing = ENGINE / "Services/Compositor/BackingStoreFactory.cpp"
+replace(backing, """#include <LibGfx/SharedImageBuffer.h>
+""", """#include <LibGfx/SharedImageBuffer.h>
+#if defined(AK_OS_ANDROID)
+#    include <core/SkCanvas.h>
+#    include <core/SkColor.h>
+#endif
+""")
+replace(backing, """bool shared_image_buffer_is_in_use([[maybe_unused]] Gfx::SharedImageBuffer const& buffer)
+""", """#if defined(AK_OS_ANDROID)
+void warm_up_gpu_before_sandbox(RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context)
+{
+    auto store = create_backing_store(RustFFI::StoreKind::SharedGpuImage, { 16, 16 }, skia_backend_context);
+    if (store.is_error()) {
+        warnln("Could not warm up the GPU before the sandbox: {}", store.error());
+        return;
+    }
+    store.value().surface->canvas().clear(SK_ColorBLACK);
+    store.value().surface->flush_and_submit();
+    warnln("Warmed up the GPU before the sandbox");
+}
+#endif
+
+bool shared_image_buffer_is_in_use([[maybe_unused]] Gfx::SharedImageBuffer const& buffer)
+""")
+
+# Запасной путь по выбору в настройках: процесс отрисовки без песочницы. Обе половины песочницы (в самом процессе и в
+# том, кто его запускает) выключаются вместе.
+helpers = ENGINE / "Libraries/LibWebView/HelperProcess.cpp"
+replace(helpers, """    RefPtr<Core::ProcessLaunchSandbox> launch_sandbox;
+    if (browser_options.disable_sandbox == DisableSandbox::Yes)
+""", """    RefPtr<Core::ProcessLaunchSandbox> launch_sandbox;
+    bool without_sandbox = browser_options.disable_sandbox == DisableSandbox::Yes;
+#if defined(AK_OS_ANDROID)
+    if (process_type == ProcessType::Compositor && getenv("LADYBIRD_UNSANDBOXED_GPU"))
+        without_sandbox = true;
+#endif
+    if (without_sandbox)
+""")
+web_process = ENGINE / "Libraries/LibWebView/Process.cpp"
+replace(web_process, """    if (Application::browser_options().disable_sandbox == DisableSandbox::Yes)
+        return false;
+    return type == ProcessType::WebContent""", """    if (Application::browser_options().disable_sandbox == DisableSandbox::Yes)
+        return false;
+    if (type == ProcessType::Compositor && getenv("LADYBIRD_UNSANDBOXED_GPU"))
+        return false;
+    return type == ProcessType::WebContent""")
+
+# AV1 на телефонах без аппаратного декодера считает процессор. Если его выключить, сайты вроде YouTube
+# отдают VP9 или H.264, которые декодирует сам телефон.
+video_decoder = ENGINE / "Libraries/LibMediaCodecs/Rust/src/ffmpeg/ffmpeg_video_decoder.rs"
+replace(video_decoder, """        if !library.has_decoder(codec.codec_id()) {
+            return None;
+        }
+""", """        if !library.has_decoder(codec.codec_id()) {
+            return None;
+        }
+        #[cfg(target_os = "android")]
+        if matches!(codec.codec_id(), CodecID::AV1) && std::env::var_os("LADYBIRD_DISABLE_AV1").is_some() {
+            return None;
+        }
 """)
 
 print("Оболочка поставлена")

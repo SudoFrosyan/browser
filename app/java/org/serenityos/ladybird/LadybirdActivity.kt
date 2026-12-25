@@ -45,6 +45,11 @@ import java.util.zip.ZipFile
 class LadybirdActivity : Activity() {
     private lateinit var store: Store
     private lateinit var downloads: Downloads
+    private lateinit var settings: Settings
+    private var extensionButtons = emptyList<ExtensionButton>()
+    private var extensionPopup: ExtensionPopup? = null
+    private val extensionPrompts = HashMap<Long, AlertDialog>()
+    private var reportedTabs = ""
     private val tabs = mutableListOf<Tab>()
     private var active: Tab? = null
     private var started = false
@@ -76,11 +81,13 @@ class LadybirdActivity : Activity() {
         SystemCertificates.waitForRefresh()
         store = Store(this)
         downloads = Downloads(this)
+        settings = Settings(this)
         setUpEnvironment()
 
         if (isolated == null)
             isolated = IsolatedHelperService.Pool(applicationContext) { fd -> nativeAddIsolatedLauncher(fd) }
-        isolated?.fill()
+        // Фоновые страницы расширений движок запускает ещё до конца initNativeCode(): процессы нужны заранее.
+        isolated?.fill(installedExtensionCount())
 
         val downloadDir = File(cacheDir, "downloads").apply { mkdirs() }
         if (!initNativeCode(
@@ -185,7 +192,7 @@ class LadybirdActivity : Activity() {
             .take(2)
         for (file in crashes) {
             report.appendLine("\n== ${file.name}")
-            report.appendLine(runCatching { file.readText().take(5000) }.getOrElse { it.toString() })
+            report.appendLine(runCatching { file.readText().take(20000) }.getOrElse { it.toString() })
         }
         report.appendLine("\n== ladybird.log")
         report.appendLine(runCatching { File(cacheDir, "ladybird.log").tail(20000) }.getOrElse { it.toString() })
@@ -325,6 +332,7 @@ class LadybirdActivity : Activity() {
         if (tab.view != null && tab.view?.parent == null)
             attach(tab)
         refresh(tab)
+        reportTabs()
     }
 
     fun pageVisited(tab: Tab) {
@@ -363,6 +371,9 @@ class LadybirdActivity : Activity() {
             attach(tab)
         tab.view?.impl?.takeIf { it.isInitialized }?.setVisible(true)
         refresh(tab)
+        if (settings.saveMemory)
+            tabs.filter { it !== tab && it !== tab.opener }.forEach { it.onDiscardRequested() }
+        reportTabs()
     }
 
     private fun newTab() {
@@ -412,6 +423,7 @@ class LadybirdActivity : Activity() {
         } else {
             active?.let { refresh(it) }
         }
+        reportTabs()
     }
 
     fun tabCrashed(tab: Tab) {
@@ -472,21 +484,129 @@ class LadybirdActivity : Activity() {
     // ---------------------------------------------------------------- меню, история, удаление
 
     private fun showMenu() {
+        val items = listOf<Pair<String, () -> Unit>>(
+            "История" to ::showHistory,
+            "Загрузки" to ::showDownloads,
+            "Расширения" to ::showExtensions,
+            "Удалить данные" to ::showDeleteData,
+            "Настройки" to ::showSettings,
+            "Лог движка" to { showReport("Лог движка") },
+        )
         val popup = PopupMenu(this, menuButton)
-        popup.menu.add(0, 1, 0, "История")
-        popup.menu.add(0, 2, 1, "Загрузки")
-        popup.menu.add(0, 3, 2, "Удалить данные")
-        popup.menu.add(0, 4, 3, "Лог движка")
+        items.forEachIndexed { index, item -> popup.menu.add(0, index, index, item.first) }
         popup.setOnMenuItemClickListener {
-            when (it.itemId) {
-                1 -> showHistory()
-                2 -> showDownloads()
-                4 -> showReport("Лог движка")
-                else -> showDeleteData()
-            }
+            items[it.itemId].second()
             true
         }
         popup.show()
+    }
+
+    // ---------------------------------------------------------------- настройки
+
+    private fun showSettings() {
+        var screen: Dialog? = null
+        fun toggle(title: String, on: Boolean, about: String, change: () -> Unit) =
+            Row("$title: ${if (on) "вкл" else "выкл"}", about, open = {
+                change()
+                screen?.dismiss()
+                showSettings()
+            }, remove = null)
+        val gpuWarning = if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.R) " На этом Android GPU может давать серый экран." else ""
+        screen = listScreen("Настройки", {
+            listOfNotNull(
+                Row("Отрисовка: ${if (settings.cpuPainting) "процессор" else "GPU"}", "Нажми, чтобы сменить.$gpuWarning", open = {
+                    settings.cpuPainting = !settings.cpuPainting
+                    screen?.dismiss()
+                    showSettings()
+                }, remove = null),
+                if (settings.cpuPainting) null else toggle("GPU без песочницы", settings.unsandboxedGpu,
+                    "Только если GPU даёт серый экран. Вредный сайт сможет добраться до куки и паролей") {
+                    settings.unsandboxedGpu = !settings.unsandboxedGpu
+                },
+                toggle("JIT", settings.jit, "Быстрее JavaScript, но слабее защита от вредных сайтов") {
+                    settings.jit = !settings.jit
+                },
+                toggle("WebGL", settings.webgl, "3D в браузере. Без него тяжёлые сайты могут быть легче") {
+                    settings.webgl = !settings.webgl
+                },
+                toggle("Видео AV1", settings.av1, "Выключено: сайты отдают VP9 или H.264, которые декодирует сам телефон") {
+                    settings.av1 = !settings.av1
+                },
+                toggle("Экономить память", settings.saveMemory, "Выгружать фоновые вкладки. Действует сразу") {
+                    settings.saveMemory = !settings.saveMemory
+                },
+                toggle("Подробный лог", settings.debugLog, "Без него движок чуть быстрее") {
+                    settings.debugLog = !settings.debugLog
+                },
+                toggle("DevTools", settings.devTools,
+                    "Сервер Firefox DevTools на порту 6000. Пока включён, к нему может подключиться любое приложение на телефоне") {
+                    settings.devTools = !settings.devTools
+                },
+            )
+        }, "Перезапустить и применить", ::restart)
+    }
+
+    /** Переменные окружения движок читает один раз, поэтому нужен новый процесс. */
+    private fun restart() {
+        saveTabs()
+        startActivity(Intent(this, LadybirdActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
+        Runtime.getRuntime().exit(0)
+    }
+
+    // ---------------------------------------------------------------- расширения (формат Firefox)
+
+    private fun showExtensions() {
+        var screen: Dialog? = null
+        screen = listScreen("Расширения", {
+            extensionButtons.map { button ->
+                Row(button.name, button.badge.ifBlank { "Открыть" }, open = { screen?.dismiss(); clickExtension(button) }, remove = null)
+            } + Row("Управление расширениями", "Удалить, отключить, настроить", open = {
+                screen?.dismiss()
+                openInNewTab("about:extensions")
+            }, remove = null)
+        }, "Установить из файла (.xpi)", { screen?.dismiss(); onChooseExtensionToInstall() }, refreshMillis = 1000)
+    }
+
+    private fun clickExtension(button: ExtensionButton) {
+        val view = active?.view?.impl?.takeIf { it.isInitialized }
+        if (view == null)
+            Toast.makeText(this, "Сначала открой страницу", Toast.LENGTH_SHORT).show()
+        else
+            nativeExtensionActionClicked(view.viewId, button.id)
+    }
+
+    /** Сколько расширений установлено, пока движок ещё не запущен: он хранит по файлу на каждое. */
+    private fun installedExtensionCount() =
+        File(filesDir, "data/Ladybird/Extensions/Installed").list { _, name -> name.endsWith(".xpi") }?.size ?: 0
+
+    private fun installExtension(uri: Uri) {
+        Thread {
+            val copy = runCatching {
+                val directory = File(cacheDir, "extensions").apply { mkdirs() }
+                directory.listFiles()?.filter { System.currentTimeMillis() - it.lastModified() > DateUtils.HOUR_IN_MILLIS }
+                    ?.forEach { it.delete() }
+                val file = File(directory, "install-${System.currentTimeMillis()}.xpi")
+                contentResolver.openInputStream(uri)!!.use { input -> file.outputStream().use { input.copyTo(it) } }
+                file
+            }.getOrNull()
+            runOnUiThread {
+                if (copy == null)
+                    Toast.makeText(this, "Не удалось прочитать файл", Toast.LENGTH_LONG).show()
+                else
+                    nativeInstallExtensionFromFile(copy.absolutePath)
+            }
+        }.start()
+    }
+
+    /** Расширениям нужно знать, какие вкладки есть и какая открыта. */
+    private fun reportTabs() {
+        val viewIds = tabs.map { it.view?.impl?.takeIf { impl -> impl.isInitialized }?.viewId ?: -1L }.toLongArray()
+        val current = tabs.indexOf(active)
+        val summary = "${viewIds.joinToString()}|$current"
+        if (tabs.isEmpty() || summary == reportedTabs)
+            return
+        reportedTabs = summary
+        nativeReportWindow(1L, false, current >= 0, false, viewIds, current, content.width, content.height)
     }
 
     private fun showHistory() {
@@ -770,6 +890,10 @@ class LadybirdActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == PICK_EXTENSION) {
+            data?.data?.takeIf { resultCode == RESULT_OK }?.let { installExtension(it) }
+            return
+        }
         if (requestCode != PICK_FILES)
             return
         val tab = filePickerTab ?: return
@@ -878,15 +1002,17 @@ class LadybirdActivity : Activity() {
         environmentReady = true
         nativeSetEnvironment("LADYBIRD_CT_LOGS", File(filesDir, "ct-logs.cnf").absolutePath)
         nativeSetEnvironment("LADYBIRD_GUARD_LOCAL_NETWORK", "1")
-        // Без JIT медленнее, зато недоступна самая частая мишень эксплойтов.
-        nativeSetEnvironment("LADYBIRD_FORBID_NEW_EXECUTABLE_MEMORY", "1")
-        nativeSetEnvironment("LIBWASM_JIT", "off")
-        nativeSetEnvironment("LIBJS_JIT", "off")
-        // На Android 11 и старше процесс отрисовки через GPU падает, поэтому там рисуем на процессоре.
-        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.R)
-            nativeSetEnvironment("LADYBIRD_FORCE_CPU_PAINTING", "1")
-        // Временно, пока движок падает: подробный лог всех его процессов в ladybird.log.
-        nativeSetEnvironment("LADYBIRD_DEBUG_LOG", "1")
+        val jit = settings.jit
+        nativeSetEnvironment("LADYBIRD_FORBID_NEW_EXECUTABLE_MEMORY", if (jit) null else "1")
+        nativeSetEnvironment("LIBWASM_JIT", if (jit) null else "off")
+        // Больше двух потоков компиляции не помещаются в адресное пространство части телефонов.
+        nativeSetEnvironment("LIBJS_JIT", if (jit) "compile-threads=2" else "off")
+        nativeSetEnvironment("LADYBIRD_FORCE_CPU_PAINTING", if (settings.cpuPainting) "1" else null)
+        nativeSetEnvironment("LADYBIRD_UNSANDBOXED_GPU", if (!settings.cpuPainting && settings.unsandboxedGpu) "1" else null)
+        nativeSetEnvironment("LADYBIRD_DISABLE_WEBGL", if (settings.webgl) null else "1")
+        nativeSetEnvironment("LADYBIRD_DEBUG_LOG", if (settings.debugLog) "1" else null)
+        nativeSetEnvironment("LADYBIRD_DISABLE_AV1", if (settings.av1) null else "1")
+        nativeSetEnvironment("LADYBIRD_DEVTOOLS", if (settings.devTools) "1" else null)
     }
 
     /** Распаковывает ресурсы движка из APK после установки или обновления. */
@@ -1041,7 +1167,7 @@ class LadybirdActivity : Activity() {
             .show()
     }
 
-    // Не поддерживается: камера, микрофон, геолокация, уведомления, passkeys, расширения, перевод.
+    // Не поддерживается: камера, микрофон, геолокация, уведомления, passkeys, перевод.
 
     private fun locationAuthorization(): Int = DENIED
 
@@ -1075,16 +1201,82 @@ class LadybirdActivity : Activity() {
     private fun onMakeDefaultBrowserRequest() {}
     private fun onExtensionActionsChanged(ids: Array<String>, names: Array<String>, badges: Array<String>, enabled: BooleanArray,
         hasOptions: BooleanArray, runsInIncognito: BooleanArray, icons: Array<Any?>, widths: IntArray, heights: IntArray,
-        hasLoadedExtensions: Boolean) {}
-    private fun onExtensionPopupOpen(viewId: Long, ownerViewId: Long, name: String, width: Int, height: Int) {}
-    private fun onExtensionPopupResize(viewId: Long, width: Int, height: Int) {}
-    private fun onExtensionPopupShow(viewId: Long) {}
-    private fun onExtensionPopupClose(viewId: Long) {}
-    private fun onExtensionPrompt(requestId: Long, isInstall: Boolean, title: String, message: String) {}
-    private fun onExtensionPromptClose(requestId: Long) {}
-    private fun onExtensionNotice(title: String, text: String) {}
-    private fun onChooseExtensionToInstall() {}
-    private fun onWindowRequest(requestId: Long, kind: Int, viewId: Long) {}
+        hasLoadedExtensions: Boolean) {
+        extensionButtons = ids.indices.map { i ->
+            val icon = (icons[i] as? IntArray)?.takeIf { widths[i] > 0 && heights[i] > 0 }
+                ?.let { android.graphics.Bitmap.createBitmap(it, widths[i], heights[i], android.graphics.Bitmap.Config.ARGB_8888) }
+            ExtensionButton(ids[i], names[i], badges[i], icon)
+        }
+    }
+
+    private fun onExtensionPopupOpen(viewId: Long, ownerViewId: Long, name: String, width: Int, height: Int) {
+        // Окно открывается над вкладкой, для которой его просили. Если открыта уже другая, оно не нужно.
+        if (active?.view?.impl?.takeIf { it.isInitialized }?.viewId != ownerViewId) {
+            nativeExtensionPopupDismissed(viewId)
+            return
+        }
+        extensionPopup?.dismiss()
+        extensionPopup = ExtensionPopup(this, viewId, name, height) { popup ->
+            nativeExtensionPopupDismissed(popup.viewId)
+            if (extensionPopup === popup)
+                extensionPopup = null
+        }
+    }
+
+    private fun onExtensionPopupResize(viewId: Long, width: Int, height: Int) {
+        extensionPopup?.takeIf { it.viewId == viewId }?.resize(height)
+    }
+
+    private fun onExtensionPopupShow(viewId: Long) {
+        val popup = extensionPopup?.takeIf { it.viewId == viewId } ?: return
+        popup.show()
+        nativeExtensionPopupDidShow(viewId)
+    }
+
+    private fun onExtensionPopupClose(viewId: Long) {
+        extensionPopup?.takeIf { it.viewId == viewId }?.dismiss()
+    }
+
+    private fun onExtensionPrompt(requestId: Long, isInstall: Boolean, title: String, message: String) {
+        var accepted = false
+        extensionPrompts[requestId] = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage(message)
+            .setPositiveButton(if (isInstall) "Добавить" else "Разрешить") { _, _ -> accepted = true }
+            .setNegativeButton("Отмена", null)
+            .setOnDismissListener {
+                extensionPrompts.remove(requestId)
+                nativeAnswerExtensionPrompt(requestId, isInstall, accepted)
+            }
+            .show()
+    }
+
+    private fun onExtensionPromptClose(requestId: Long) {
+        val dialog = extensionPrompts.remove(requestId) ?: return
+        dialog.setOnDismissListener(null)
+        dialog.dismiss()
+    }
+
+    private fun onExtensionNotice(title: String, text: String) {
+        AlertDialog.Builder(this).setTitle(title).setMessage(text).setPositiveButton("OK", null).show()
+    }
+
+    private fun onChooseExtensionToInstall() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+        runCatching { startActivityForResult(intent, PICK_EXTENSION) }
+    }
+
+    /** Расширения просят что-то сделать с вкладками. Умеем только переключить вкладку. */
+    private fun onWindowRequest(requestId: Long, kind: Int, viewId: Long) {
+        val tab = tabs.firstOrNull { it.view?.impl?.takeIf { impl -> impl.isInitialized }?.viewId == viewId }
+        if (kind == WINDOW_REQUEST_ACTIVATE_TAB && tab != null) {
+            show(tab)
+            nativeWindowRequestDone(requestId, null)
+        } else {
+            nativeWindowRequestDone(requestId, "This browser can't do that")
+        }
+    }
+
     private fun onTranslatorDetectLanguage(requestId: Long, text: String, hint: String) {}
     private fun onTranslatorTargetLanguages(requestId: Long, source: String, languages: Array<String>) {}
     private fun onTranslatorCreateSession(sessionId: Long, source: String, target: String) {}
@@ -1112,6 +1304,8 @@ class LadybirdActivity : Activity() {
 
     companion object {
         private const val PICK_FILES = 1
+        private const val PICK_EXTENSION = 2
+        private const val WINDOW_REQUEST_ACTIVATE_TAB = 1
         private const val DENIED = 2
 
         init {
@@ -1127,6 +1321,14 @@ class LadybirdActivity : Activity() {
         private external fun nativeSetEnvironment(name: String, value: String?)
 
         @JvmStatic private external fun nativeAddIsolatedLauncher(fd: Int)
+        @JvmStatic private external fun nativeReportWindow(windowKey: Long, isPrivate: Boolean, isFocused: Boolean,
+            isClosing: Boolean, viewIds: LongArray, currentIndex: Int, width: Int, height: Int)
+        @JvmStatic private external fun nativeWindowRequestDone(requestId: Long, error: String?)
+        @JvmStatic private external fun nativeExtensionActionClicked(ownerViewId: Long, extensionId: String)
+        @JvmStatic private external fun nativeExtensionPopupDidShow(viewId: Long)
+        @JvmStatic private external fun nativeExtensionPopupDismissed(viewId: Long)
+        @JvmStatic private external fun nativeInstallExtensionFromFile(path: String)
+        @JvmStatic private external fun nativeAnswerExtensionPrompt(requestId: Long, isInstall: Boolean, accepted: Boolean)
         @JvmStatic private external fun nativeExternalUrlHandlerResolved(requestId: Long, handler: Long, applicationName: String)
         @JvmStatic private external fun nativeExternalUrlLaunched(requestId: Long, launched: Boolean)
         @JvmStatic private external fun nativeAnswerView(viewId: Long, answerId: Long, answer: Boolean)

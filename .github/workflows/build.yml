@@ -102,6 +102,8 @@ jobs:
         timeout-minutes: 290
         working-directory: engine
         run: |
+          # Статистика только за этот запуск, а не накопленная вместе с кэшем.
+          ccache --zero-stats
           UI/Android/build-native.sh arm64-v8a
           ccache --show-stats
 

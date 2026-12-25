@@ -103,7 +103,7 @@ fun Activity.listScreen(
                 setOnClickListener { item.open() }
                 addView(label(item.title, 16f, palette.text))
                 if (item.subtitle.isNotEmpty())
-                    addView(label(item.subtitle, 13f, palette.muted))
+                    addView(label(item.subtitle, 13f, palette.muted).apply { maxLines = 3 })
             }
             line.addView(texts, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             val remove = item.remove
