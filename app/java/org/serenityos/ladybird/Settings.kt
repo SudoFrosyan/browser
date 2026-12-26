@@ -44,7 +44,7 @@ class Settings(context: Context) {
         get() = prefs.getBoolean("devTools", false)
         set(value) = save("devTools", value)
 
-    /** Шум при чтении canvas, WebGL и звука: отпечаток меняется после каждого перезапуска. */
+    /** Шум при чтении canvas, WebGL и звука: отпечаток меняется после каждой загрузки страницы. */
     var noiseCanvas: Boolean
         get() = prefs.getBoolean("noiseCanvas", true)
         set(value) = save("noiseCanvas", value)
@@ -66,6 +66,28 @@ class Settings(context: Context) {
         set(value) {
             prefs.edit().putString("webrtc", value.name).commit()
         }
+
+    /** Вырезать из ссылок utm, fbclid и прочие метки слежки. */
+    var stripTracking: Boolean
+        get() = prefs.getBoolean("stripTracking", true)
+        set(value) = save("stripTracking", value)
+
+    var blockThirdPartyCookies: Boolean
+        get() = prefs.getBoolean("blockThirdPartyCookies", true)
+        set(value) = save("blockThirdPartyCookies", value)
+
+    var httpsOnly: Boolean
+        get() = prefs.getBoolean("httpsOnly", true)
+        set(value) = save("httpsOnly", value)
+
+    var randomUserAgent: Boolean
+        get() = prefs.getBoolean("randomUserAgent", false)
+        set(value) = save("randomUserAgent", value)
+
+    /** Просить у сайтов версию для компьютера. */
+    var desktop: Boolean
+        get() = prefs.getBoolean("desktop", false)
+        set(value) = save("desktop", value)
 
     /** Поле своего отпечатка; пустая строка означает настоящее значение. */
     fun fingerprint(field: Fingerprint): String = prefs.getString("fp.${field.name}", "").orEmpty()

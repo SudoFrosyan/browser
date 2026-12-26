@@ -4,6 +4,7 @@
 # Идёт через уже существующее сообщение о разрешениях сайта, чтобы не менять протокол и JNI.
 operations = ENGINE / "Services/Hub/OperationsAndroid.cpp"
 replace(operations, "#include <LibURL/Parser.h>\n", """#include <LibURL/Parser.h>
+#include <LibCore/File.h>
 #include <LibURL/Site.h>
 #include <LibWebCommon/StorageAPI/StorageKey.h>
 #include <LibWebView/CookieJar.h>
@@ -11,13 +12,23 @@ replace(operations, "#include <LibURL/Parser.h>\n", """#include <LibURL/Parser.h
 #include <LibWebView/IndexedDBRegistry.h>
 #include <LibWebView/ServiceWorkerRegistry.h>
 #include <LibWebView/StorageJar.h>
+#include <stdio.h>
 """)
 replace(operations, "void hub_set_site_permission_decision(Arguments::SetSitePermissionDecision& arguments)\n",
-        (HERE / "clear_site.cpp.part").read_text() +
+        (HERE / "clear_site.cpp.part").read_text() + (HERE / "cookies.cpp.part").read_text() +
         "\nvoid hub_set_site_permission_decision(Arguments::SetSitePermissionDecision& arguments)\n")
 replace(operations, """    auto url = URL::Parser::basic_parse(origin);
     auto name = Web::Permissions::permission_name_from_string(permission);""",
-        """    auto url = URL::Parser::basic_parse(origin);
+        """    // Куки: вместо адреса здесь путь к файлу.
+    if (permission == "export-cookies"sv) {
+        export_cookies(origin);
+        return;
+    }
+    if (permission == "import-cookies"sv) {
+        import_cookies(origin);
+        return;
+    }
+    auto url = URL::Parser::basic_parse(origin);
     if (url.has_value() && permission == "clear-site-data"sv) {
         clear_data_of_site(*url);
         return;
@@ -325,8 +336,6 @@ rust_web = libweb / "Bindings/Rust/src"
 
 # Шум в toDataURL / toBlob: значением переменной служит случайное зерно этого запуска.
 serialize_bitmap = libweb / "HTML/Canvas/SerializeBitmap.cpp"
-replace(serialize_bitmap, "#include <LibGfx/ImageFormats/PNGWriter.h>\n",
-        "#include <LibGfx/ImageFormats/PNGWriter.h>\n#include <stdlib.h>\n")
 replace(serialize_bitmap, "static ErrorOr<ByteBuffer> encode_bitmap(", """static ErrorOr<NonnullRefPtr<Gfx::Bitmap>> with_canvas_noise(Gfx::Bitmap const& source, u64 seed)
 {
     auto bitmap = TRY(source.clone());
@@ -350,11 +359,102 @@ replace(serialize_bitmap, "static ErrorOr<ByteBuffer> encode_bitmap(", """static
 }
 
 static ErrorOr<ByteBuffer> encode_bitmap(""")
+replace(serialize_bitmap, """void* receiver, void (*receive)(void*, u8 const*, size_t));
+""", """u64 noise_seed, void* receiver, void (*receive)(void*, u8 const*, size_t));
+""")
+replace(serialize_bitmap, "bool as_jpeg, Optional<i32> jpeg_quality)\n{", "bool as_jpeg, Optional<i32> jpeg_quality, u64 noise_seed)\n{")
+replace(serialize_bitmap, """i32 jpeg_quality, void* receiver, void (*receive)(void*, u8 const*, size_t))
+{""", """i32 jpeg_quality, u64 noise_seed, void* receiver, void (*receive)(void*, u8 const*, size_t))
+{""")
+replace(serialize_bitmap, "Optional<i32> {});\n", "Optional<i32> {}, noise_seed);\n")
 replace(serialize_bitmap, "    auto bitmap = frame.bitmap_sharing_pixels();\n",
         """    NonnullRefPtr<Gfx::Bitmap const> bitmap = frame.bitmap_sharing_pixels();
-    if (auto const* seed = getenv("LADYBIRD_NOISE_CANVAS"))
-        bitmap = TRY(with_canvas_noise(*bitmap, strtoull(seed, nullptr, 10)));
+    if (noise_seed != 0)
+        bitmap = TRY(with_canvas_noise(*bitmap, noise_seed));
 """)
+
+# Зерно для документа: зерно запуска вместе с временем его загрузки, поэтому после перезагрузки страницы шум другой,
+# а внутри одной страницы одинаковый.
+offscreen = rust_web / "html/offscreen_canvas.rs"
+offscreen.write_text(offscreen.read_text() + """
+/// The seed of the noise for a document, or 0 if the noise of this variable is off.
+pub(crate) fn noise_seed(variable: &str, time_origin: f64) -> u64 {
+    std::env::var(variable)
+        .ok()
+        .and_then(|seed| seed.parse::<u64>().ok())
+        .map_or(0, |seed| {
+            let mut hash = seed ^ time_origin.to_bits();
+            hash = (hash ^ (hash >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            hash = (hash ^ (hash >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (hash ^ (hash >> 31)) | 1
+        })
+}
+""")
+replace(offscreen, """        jpeg_quality: i32,
+        receiver: *mut c_void,""", """        jpeg_quality: i32,
+        noise_seed: u64,
+        receiver: *mut c_void,""")
+replace(offscreen, """    quality: Option<f64>,
+    read_file: F,
+""", """    quality: Option<f64>,
+    noise_seed: u64,
+    read_file: F,
+""")
+replace(offscreen, """            jpeg_quality.unwrap_or(0),
+""", """            jpeg_quality.unwrap_or(0),
+            noise_seed,
+""")
+replace(offscreen, """            global_realm,
+            result,
+            bitmap,
+            options,
+        };""", """            global_realm,
+            result,
+            bitmap,
+            options,
+            noise_seed: noise_seed(
+                "LADYBIRD_NOISE_CANVAS",
+                settings_object_of_realm(vm, global_realm).time_origin(),
+            ),
+        };""")
+replace(offscreen, "serialize_bitmap(bitmap, &request.options.r#type, request.options.quality, <[u8]>::to_vec)",
+        "serialize_bitmap(\n                    bitmap,\n                    &request.options.r#type,\n"
+        "                    request.options.quality,\n                    request.noise_seed,\n"
+        "                    <[u8]>::to_vec,\n                )")
+replace(offscreen, """    options: ImageEncodeOptions,
+}""", """    options: ImageEncodeOptions,
+    #[gc(untraced)]
+    noise_seed: u64,
+}""")
+
+canvas_element = rust_web / "html/html_canvas_element.rs"
+replace(canvas_element, "PlaceholderLink, serialize_bitmap};", "PlaceholderLink, noise_seed, serialize_bitmap};")
+canvas_element.write_text(canvas_element.read_text() + """
+fn canvas_noise_seed(canvas: &DomNode) -> u64 {
+    // SAFETY: The node is live, and LibWeb returns the live relevant settings object of its node document.
+    let settings_object = unsafe {
+        CppEnvironmentSettingsObject::from_raw(web_bindings_relevant_settings_object_of_node_document(canvas.as_ptr()))
+    };
+    noise_seed("LADYBIRD_NOISE_CANVAS", settings_object.time_origin())
+}
+""")
+replace(canvas_element, "serialize_bitmap(&bitmap, &r#type, quality_if_number(quality), |bytes| {",
+        "serialize_bitmap(&bitmap, &r#type, quality_if_number(quality), canvas_noise_seed(this), |bytes| {")
+replace(canvas_element, """    #[gc(untraced)]
+    quality: Option<f64>,
+}""", """    #[gc(untraced)]
+    quality: Option<f64>,
+    #[gc(untraced)]
+    noise_seed: u64,
+}""")
+replace(canvas_element, """        quality: quality_if_number(quality),
+    };""", """        quality: quality_if_number(quality),
+        noise_seed: canvas_noise_seed(this),
+    };""")
+replace(canvas_element, "serialize_bitmap(&result, &serialization.r#type, serialization.quality, <[u8]>::to_vec)",
+        "serialize_bitmap(\n                &result,\n                &serialization.r#type,\n"
+        "                serialization.quality,\n                serialization.noise_seed,\n"
+        "                <[u8]>::to_vec,\n            )")
 
 # То же для getImageData. Зерно смешивается с координатами, поэтому повторное чтение даёт те же пиксели.
 image_data_rs = rust_web / "html/canvas_image_data.rs"
@@ -364,10 +464,11 @@ replace(image_data_rs, """                core::ptr::copy_nonoverlapping(source,
 """, """                core::ptr::copy_nonoverlapping(source, destination, row_size);
             }
         }
-        if let Some(seed) = std::env::var("LADYBIRD_NOISE_CANVAS")
-            .ok()
-            .and_then(|seed| seed.parse::<u64>().ok())
-        {
+        let seed = crate::html::offscreen_canvas::noise_seed(
+            "LADYBIRD_NOISE_CANVAS",
+            crate::bindings::environment_settings_object::settings_object_of_realm(cx.vm(), cx.realm()).time_origin(),
+        );
+        if seed != 0 {
             for row in 0..rows {
                 for column in 0..row_size / BYTES_PER_PIXEL {
                     let mut hash = seed ^ (((top as u64 + row as u64) << 32) | (left as u64 + column as u64));
@@ -394,13 +495,19 @@ replace(image_data_rs, """                core::ptr::copy_nonoverlapping(source,
 # WebGL: шум в readPixels и подмена названия видеочипа.
 buffer_source = rust_web / "web_gl/buffer_source.rs"
 buffer_source.write_text(buffer_source.read_text() + """
-pub(crate) fn with_readback_noise(pixels: &[u8], format: u32, r#type: u32) -> std::borrow::Cow<'_, [u8]> {
+pub(crate) fn with_readback_noise(
+    pixels: &[u8],
+    format: u32,
+    r#type: u32,
+    time_origin: f64,
+) -> std::borrow::Cow<'_, [u8]> {
     const RGBA: u32 = 0x1908;
     const UNSIGNED_BYTE: u32 = 0x1401;
-    let seed = std::env::var("LADYBIRD_NOISE_WEBGL")
-        .ok()
-        .and_then(|seed| seed.parse::<u64>().ok());
-    let (Some(seed), RGBA, UNSIGNED_BYTE) = (seed, format, r#type) else {
+    let seed = crate::html::offscreen_canvas::noise_seed("LADYBIRD_NOISE_WEBGL", time_origin);
+    if seed == 0 {
+        return std::borrow::Cow::Borrowed(pixels);
+    }
+    let (RGBA, UNSIGNED_BYTE) = (format, r#type) else {
         return std::borrow::Cow::Borrowed(pixels);
     };
     let mut noisy = pixels.to_vec();
@@ -418,12 +525,24 @@ pub(crate) fn with_readback_noise(pixels: &[u8], format: u32, r#type: u32) -> st
 """)
 webgl1 = rust_web / "web_gl/web_gl_rendering_context_overloads.rs"
 replace(webgl1, "if write_checked(&view, pixels, 0).is_err() {",
-        "let pixels = super::buffer_source::with_readback_noise(pixels, format, r#type);\n"
+        "let time_origin =\n"
+        "                    crate::bindings::environment_settings_object::settings_object_of_realm(cx.vm(), cx.realm())\n"
+        "                        .time_origin();\n"
+        "                let pixels = super::buffer_source::with_readback_noise(pixels, format, r#type, time_origin);\n"
         "                if write_checked(&view, &pixels, 0).is_err() {")
 webgl2 = rust_web / "web_gl/web_gl2_rendering_context_overloads.rs"
 replace(webgl2, "if write_checked(&dst_data, pixels, destination_bytes.start).is_err() {",
-        "let pixels = super::buffer_source::with_readback_noise(pixels, format, r#type);\n"
+        "let time_origin =\n"
+        "                    crate::bindings::environment_settings_object::settings_object_of_realm(cx.vm(), cx.realm())\n"
+        "                        .time_origin();\n"
+        "                let pixels = super::buffer_source::with_readback_noise(pixels, format, r#type, time_origin);\n"
         "                if write_checked(&dst_data, &pixels, destination_bytes.start).is_err() {")
+for overloads, name in ((webgl1, "read_pixels"), (webgl2, "read_pixels_with_offset")):
+    replace(overloads, f"""pub(crate) fn {name}(
+        &self,
+        _: &BrandedCallContext<'_>,""", f"""pub(crate) fn {name}(
+        &self,
+        cx: &BrandedCallContext<'_>,""")
 parameters = rust_web / "web_gl/parameters.rs"
 replace(parameters, """    let vendor = context.proxy.get_string(GL_VENDOR);
 """, """    if let Some(vendor) = std::env::var_os("LADYBIRD_GL_VENDOR") {
@@ -442,10 +561,12 @@ replace(parameters, """fn unmasked_renderer(context: &ContextState, cx: &Branded
 offline_audio = rust_web / "web_audio/offline_audio_context.rs"
 replace(offline_audio, """                overwrite_float32_array(&channel_data, &rendered_channels[channel_index as usize]);
 """, """                let samples = &rendered_channels[channel_index as usize];
-                let seed = std::env::var("LADYBIRD_NOISE_AUDIO")
-                    .ok()
-                    .and_then(|seed| seed.parse::<u64>().ok());
-                if let Some(seed) = seed {
+                let seed = crate::html::offscreen_canvas::noise_seed(
+                    "LADYBIRD_NOISE_AUDIO",
+                    crate::bindings::environment_settings_object::settings_object_of_realm(vm, self.context.realm())
+                        .time_origin(),
+                );
+                if seed != 0 {
                     let noisy: Vec<f32> = samples
                         .iter()
                         .enumerate()
@@ -532,3 +653,48 @@ replace(libweb / "WebAuthentication/PublicKeyCredential.idl",
         "[SecureContext, Exposed=Window, ImplementedIn=Rust, Experimental]\ninterface PublicKeyCredential :")
 # Сам процесс захвата экрана не собирается и в APK не попадает.
 replace(build_native, "| grep -v '[()]' | tr -d ' ')", "| grep -v '[()]' | grep -v ScreenCaptureServer | tr -d ' ')")
+
+# Сторонние куки: не отдавать и не сохранять. partition_key непустой ровно тогда, когда контекст сторонний.
+replace(cookie_jar, "    auto cookie_list = get_matching_cookies(url, source, partition_key_for(url, context), same_site_context);\n",
+        """    auto partition_key = partition_key_for(url, context);
+    if (!partition_key.is_empty() && getenv("LADYBIRD_BLOCK_THIRD_PARTY_COOKIES"))
+        return {};
+    auto cookie_list = get_matching_cookies(url, source, partition_key, same_site_context);
+""")
+replace(cookie_jar, "    // 1. A user agent MAY ignore a received cookie in its entirety. See Section 5.3.\n",
+        """    // 1. A user agent MAY ignore a received cookie in its entirety. See Section 5.3.
+    if (getenv("LADYBIRD_BLOCK_THIRD_PARTY_COOKIES") && !partition_key_for(url, context).is_empty())
+        return {};
+""")
+cookie_jar.write_text("#include <stdlib.h>\n" + cookie_jar.read_text())
+
+# Случайный User-Agent: для каждого сайта свой из списка, после перезапуска другой. Только вместо мобильного,
+# чтобы не мешать режиму ПК. Значением переменной служит зерно этого запуска.
+http_cpp = ENGINE / "Libraries/LibFetch/Fetch/Infrastructure/HTTP.cpp"
+replace(http_cpp, "#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>\n",
+        "#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>\n#include <LibURL/Site.h>\n#include <stdlib.h>\n")
+replace(http_cpp, """    return loader_config.user_agent_for(top_level_origin, origin);
+""", """    auto user_agent = loader_config.user_agent_for(top_level_origin, origin);
+    auto const* seed = getenv("LADYBIRD_RANDOM_USER_AGENT");
+    if (!seed || !user_agent.bytes_as_string_view().contains("Mobile"sv))
+        return user_agent;
+
+#define ANDROID_WEBKIT "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) "
+    static constexpr StringView templates[] {
+        ANDROID_WEBKIT "Chrome/159.0.0.0 Mobile Safari/537.36"sv,
+        ANDROID_WEBKIT "Chrome/158.0.0.0 Mobile Safari/537.36"sv,
+        ANDROID_WEBKIT "Chrome/157.0.0.0 Mobile Safari/537.36"sv,
+        ANDROID_WEBKIT "Chrome/159.0.0.0 Mobile Safari/537.36 EdgA/159.0.0.0"sv,
+        ANDROID_WEBKIT "SamsungBrowser/28.0 Chrome/151.0.0.0 Mobile Safari/537.36"sv,
+    };
+#undef ANDROID_WEBKIT
+
+    u64 hash = strtoull(seed, nullptr, 10);
+    if (auto site = URL::Site::serialize_for_partitioning(top_level_origin); site.has_value()) {
+        auto name = site->to_utf8();
+        for (auto byte : name.bytes())
+            hash = (hash ^ byte) * 0x100000001b3ULL;
+    }
+    auto chosen = templates[(hash >> 32) % (sizeof(templates) / sizeof(templates[0]))];
+    return MUST(String::from_utf8(chosen));
+""")

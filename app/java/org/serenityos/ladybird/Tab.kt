@@ -13,6 +13,8 @@ class Tab(
     var title: String = "",
     /** Вкладка, открывшая эту: при закрытии возвращаемся к ней. */
     var opener: Tab? = null,
+    /** Без истории и сохранения; куки отдельные и стираются с закрытием последней такой вкладки. */
+    val isPrivate: Boolean = opener?.isPrivate == true,
 ) : WebViewClient {
     /** Типы, которых требует мост к движку. Перевод страниц не используется. */
     class TranslationTarget(val language: String, val needsDownload: Boolean, val downloading: Boolean)
@@ -34,7 +36,8 @@ class Tab(
         view?.let { return it }
         val created = WebView(browser)
         created.client = this
-        created.initialize(false, existingViewId)
+        created.desktopLayout = browser.settings.desktop
+        created.initialize(isPrivate, existingViewId)
         if (discardedState >= 0) {
             created.impl.restoreStateOfDiscardedTab(discardedState)
             discardedState = -1
@@ -132,25 +135,25 @@ class Tab(
     override fun onActivateRequested() = browser.show(this)
 
     override fun onContextMenu(kind: Int, url: String?, x: Int, y: Int, hasImage: Boolean) =
-        browser.contextMenu(this, kind, url)
+        browser.dialogs.contextMenu(this, kind, url)
 
-    override fun onRequestAlert(message: String) = browser.pageAlert(this, message)
-    override fun onRequestConfirm(message: String) = browser.pageConfirm(this, message)
-    override fun onRequestPrompt(message: String, default: String) = browser.pagePrompt(this, message, default)
+    override fun onRequestAlert(message: String) = browser.dialogs.pageAlert(this, message)
+    override fun onRequestConfirm(message: String) = browser.dialogs.pageConfirm(this, message)
+    override fun onRequestPrompt(message: String, default: String) = browser.dialogs.pagePrompt(this, message, default)
 
     override fun onRequestSelectDropdown(labels: Array<String>, ids: IntArray, enabled: BooleanArray, selectedIndex: Int) =
-        browser.pageSelect(this, labels, ids, enabled, selectedIndex)
+        browser.dialogs.pageSelect(this, labels, ids, enabled, selectedIndex)
 
-    override fun onRequestFilePicker(types: Array<String>, multiple: Boolean) = browser.pageFiles(this, types, multiple)
-    override fun onRequestColorPicker(color: Int) = browser.pageColor(this, color)
+    override fun onRequestFilePicker(types: Array<String>, multiple: Boolean) = browser.dialogs.pageFiles(this, types, multiple)
+    override fun onRequestColorPicker(color: Int) = browser.dialogs.pageColor(this, color)
 
     override fun onRequestDatePicker(type: String, value: String, minimum: String, maximum: String) =
-        browser.pageDate(this, type, value)
+        browser.dialogs.pageDate(this, type, value)
 
     override fun onRequestPermission(answerId: Long, permission: Int, origin: String, systemDenied: Boolean) =
-        browser.askPermission(this, answerId, permission, origin, systemDenied)
+        browser.permissions.ask(this, answerId, permission, origin, systemDenied)
 
-    override fun onCancelPermissionPrompt() = browser.cancelPermissionPrompt(this)
+    override fun onCancelPermissionPrompt() = browser.permissions.cancel(this)
 
     override fun onRequestPasskeyChoice(answerId: Long, kind: Int, rpId: String, options: Array<String>) {
         view?.impl?.answerPasskeyChoice(answerId, -1)

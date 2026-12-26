@@ -1,0 +1,81 @@
+// Экспорт и импорт куки в формате расширения Cookie-Editor: массив объектов с name, value, domain и прочими.
+static void export_cookies(ByteString const& path)
+{
+    JsonArray array;
+    for (auto const& cookie : WebView::Application::default_session().cookie_jar->get_all_cookies()) {
+        JsonObject object;
+        object.set("name"sv, cookie.name);
+        object.set("value"sv, cookie.value);
+        object.set("domain"sv, cookie.host_only ? cookie.domain : MUST(String::formatted(".{}", cookie.domain)));
+        object.set("path"sv, cookie.path);
+        object.set("secure"sv, cookie.secure);
+        object.set("httpOnly"sv, cookie.http_only);
+        object.set("hostOnly"sv, cookie.host_only);
+        object.set("session"sv, !cookie.persistent);
+        object.set("sameSite"sv, MUST(String::from_utf8(HTTP::Cookie::same_site_to_string(cookie.same_site))));
+        if (cookie.persistent)
+            object.set("expirationDate"sv, cookie.expiry_time.seconds_since_epoch());
+        object.set("partitionKey"sv, cookie.partition_key.to_utf8());
+        array.must_append(move(object));
+    }
+
+    // Приложение ждёт появления файла, поэтому он появляется уже целым.
+    auto temporary = ByteString::formatted("{}.part", path);
+    {
+        auto file = Core::File::open(temporary, Core::File::OpenMode::Write);
+        if (file.is_error())
+            return;
+        auto json = array.serialized();
+        if (file.value()->write_until_depleted(json.bytes()).is_error())
+            return;
+    }
+    rename(temporary.characters(), path.characters());
+}
+
+static void import_cookies(ByteString const& path)
+{
+    auto file = Core::File::open(path, Core::File::OpenMode::Read);
+    if (file.is_error())
+        return;
+    auto contents = file.value()->read_until_eof();
+    if (contents.is_error())
+        return;
+    auto json = JsonValue::from_string(StringView { contents.value() });
+    if (json.is_error() || !json.value().is_array())
+        return;
+
+    auto& jar = *WebView::Application::default_session().cookie_jar;
+    json.value().as_array().for_each([&](JsonValue const& value) {
+        if (!value.is_object())
+            return;
+        auto const& object = value.as_object();
+        auto name = object.get_string("name"sv);
+        auto content = object.get_string("value"sv);
+        auto domain = object.get_string("domain"sv);
+        if (!name.has_value() || !content.has_value() || !domain.has_value() || domain->is_empty())
+            return;
+
+        HTTP::Cookie::Cookie cookie;
+        cookie.name = *name;
+        cookie.value = *content;
+        auto host = domain->bytes_as_string_view();
+        bool leading_dot = host.starts_with('.');
+        cookie.domain = MUST(String::from_utf8(host.substring_view(leading_dot ? 1 : 0)));
+        cookie.host_only = object.get_bool("hostOnly"sv).value_or(!leading_dot);
+        auto cookie_path = object.get_string("path"sv);
+        cookie.path = cookie_path.has_value() ? *cookie_path : "/"_string;
+        cookie.secure = object.get_bool("secure"sv).value_or(false);
+        cookie.http_only = object.get_bool("httpOnly"sv).value_or(false);
+        if (auto same_site = object.get_string("sameSite"sv); same_site.has_value())
+            cookie.same_site = HTTP::Cookie::same_site_from_string(*same_site);
+        if (auto partition_key = object.get_string("partitionKey"sv); partition_key.has_value())
+            cookie.partition_key = Utf16String::from_utf8(*partition_key);
+        cookie.creation_time = UnixDateTime::now();
+        cookie.last_access_time = UnixDateTime::now();
+        // Без срока это сессионная кука. Срок в прошлом удаляет куку.
+        auto expires = object.get_double_with_precision_loss("expirationDate"sv);
+        cookie.persistent = expires.has_value();
+        cookie.expiry_time = expires.has_value() ? UnixDateTime::from_seconds_since_epoch(static_cast<i64>(*expires)) : UnixDateTime::latest();
+        jar.update_cookie(move(cookie));
+    });
+}

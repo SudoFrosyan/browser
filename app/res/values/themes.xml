@@ -1,4 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.Browser" parent="android:Theme.DeviceDefault.Light.NoActionBar" />
+    <!-- Свои экраны прозрачные: браузер под ними не останавливается, и звук играет дальше. -->
+    <style name="Theme.Browser.Screen">
+        <item name="android:windowIsTranslucent">true</item>
+    </style>
 </resources>

@@ -87,6 +87,32 @@
             </intent-filter>
         </activity>
 
+        <!-- Экраны меню. Движок живёт в LadybirdActivity, они обращаются к нему. -->
+        <activity
+            android:name=".SettingsActivity"
+            android:exported="false"
+            android:theme="@style/Theme.Browser.Screen" />
+        <activity
+            android:name=".PrivacyActivity"
+            android:exported="false"
+            android:theme="@style/Theme.Browser.Screen" />
+        <activity
+            android:name=".HistoryActivity"
+            android:exported="false"
+            android:theme="@style/Theme.Browser.Screen" />
+        <activity
+            android:name=".DownloadsActivity"
+            android:exported="false"
+            android:theme="@style/Theme.Browser.Screen" />
+        <activity
+            android:name=".SitePermissionsActivity"
+            android:exported="false"
+            android:theme="@style/Theme.Browser.Screen" />
+        <activity
+            android:name=".CookiesActivity"
+            android:exported="false"
+            android:theme="@style/Theme.Browser.Screen" />
+
         <!-- Процесс движка со своим пользователем Android для каждого сайта. -->
         <service
             android:name=".IsolatedHelperService"

@@ -59,26 +59,17 @@ class Row(
     val remove: (() -> Unit)?,
 )
 
-/**
- * Список на весь экран: история, загрузки, вкладки. [rows] перечитываются после каждого удаления, а если задан
- * [refreshMillis], то и по таймеру.
- */
-fun Activity.listScreen(
-    title: String,
-    rows: () -> List<Row>,
-    footer: String? = null,
-    onFooter: (() -> Unit)? = null,
-    refreshMillis: Long = 0,
-): Dialog {
+/** Заголовок, прокручиваемый список и кнопка внизу. [fill] перечитывает строки. */
+class ListView(val root: View, val fill: () -> Unit)
+
+fun Activity.listView(title: String, rows: () -> List<Row>, footer: String? = null, onFooter: (() -> Unit)? = null): ListView {
     val palette = Palette(isNight)
-    val dialog = Dialog(this, android.R.style.Theme_DeviceDefault_DayNight)
-    dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
     val root = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         setBackgroundColor(palette.background)
     }
     root.setOnApplyWindowInsetsListener { view, insets ->
-        val bars = insets.getInsets(WindowInsets.Type.systemBars())
+        val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime())
         view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
         WindowInsets.CONSUMED
     }
@@ -130,19 +121,33 @@ fun Activity.listScreen(
         root.addView(button, params)
     }
 
-    dialog.setContentView(root)
+    return ListView(root, ::fill)
+}
+
+/** Список поверх браузера: вкладки и расширения. Если задан [refreshMillis], перечитывается по таймеру. */
+fun Activity.listScreen(
+    title: String,
+    rows: () -> List<Row>,
+    footer: String? = null,
+    onFooter: (() -> Unit)? = null,
+    refreshMillis: Long = 0,
+): Dialog {
+    val dialog = Dialog(this, android.R.style.Theme_DeviceDefault_DayNight)
+    dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+    val list = listView(title, rows, footer, onFooter)
+    dialog.setContentView(list.root)
     dialog.window?.setDecorFitsSystemWindows(false)
-    if (refreshMillis > 0) {
-        val tick = object : Runnable {
-            override fun run() {
-                if (!dialog.isShowing)
-                    return
-                fill()
-                root.postDelayed(this, refreshMillis)
-            }
-        }
-        dialog.setOnShowListener { root.postDelayed(tick, refreshMillis) }
-    }
+    if (refreshMillis > 0)
+        dialog.setOnShowListener { refreshEvery(list, refreshMillis) { dialog.isShowing } }
     dialog.show()
     return dialog
+}
+
+fun refreshEvery(list: ListView, millis: Long, visible: () -> Boolean) {
+    list.root.postDelayed({
+        if (visible()) {
+            list.fill()
+            refreshEvery(list, millis, visible)
+        }
+    }, millis)
 }

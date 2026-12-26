@@ -30,7 +30,30 @@ replace(options, """    set(RUSTC_TARGET_PGO_FLAGS -Cprofile-generate=${CMAKE_BI
 """, """    set(RUSTC_TARGET_PGO_FLAGS)
 """)
 replace("Meta/record-pgo-profile.py", '{"C++", "Rust"} - languages_in_profile', '{"C++"} - languages_in_profile')
+# Порог общего числа счётчиков в движке рассчитан на C++ вместе с Rust. Вместо него проверяем главное:
+# попали ли в профиль счётчики отрисовщика страниц (вёрстка есть только в нём), и печатаем, что записал каждый процесс.
+replace("Meta/record-pgo-profile.py", """    if summary["total_count"] < MINIMUM_TOTAL_COUNT:
+        log(f"{workload} recorded a total count below {MINIMUM_TOTAL_COUNT}")
+        return None
+""", """    for raw_profile in raw_profiles:
+        part = profile_summary(llvm_profdata, raw_profile)
+        log(f"{raw_profile.name}: {raw_profile.stat().st_size} bytes, count {part['total_count']}")
+    hottest = subprocess.run(
+        [llvm_profdata, "show", "--topn=40", str(profile)], capture_output=True, text=True, check=True
+    ).stdout
+    log("hottest functions:")
+    print(hottest, flush=True)
+    covered = subprocess.run(
+        [llvm_profdata, "show", "--all-functions", "--covered", str(profile)], capture_output=True, text=True, check=True
+    ).stdout
+    if "3Web6Layout" not in covered:
+        log(f"{workload} recorded no counts from the page renderer")
+        return None
+""")
+# Браузер со счётчиками выходит медленно, а убитый процесс свой профиль не записывает.
+replace("../web-benchmarks/run.py", "SHUTDOWN_GRACE_PERIOD_SECONDS = 10", "SHUTDOWN_GRACE_PERIOD_SECONDS = 600")
 PY
+export PYTHONUNBUFFERED=1
 
 export VCPKG_ROOT=$ENGINE/Build/vcpkg-distribution
 export CC=clang-21 CXX=clang++-21

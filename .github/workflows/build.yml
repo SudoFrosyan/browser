@@ -60,7 +60,7 @@ jobs:
             engine/UI/Android/src/main/assets/ladybird-assets.zip
             engine/UI/Android/build/helpers
             engine/UI/Android/build/prebuilt-jni
-          key: engine-${{ env.ENGINE_REF }}-${{ hashFiles('patch/engine.py', 'patch/clear_site.cpp.part', 'app/build.gradle.kts', 'pgo-profile/ladybird.proftext') }}
+          key: engine-${{ env.ENGINE_REF }}-${{ hashFiles('patch/engine.py', 'patch/clear_site.cpp.part', 'patch/cookies.cpp.part', 'app/build.gradle.kts', 'pgo-profile/ladybird.proftext') }}
 
       - name: Освободить место
         if: steps.engine.outputs.cache-hit != 'true'
@@ -166,12 +166,19 @@ jobs:
             engine/UI/Android/src/main/assets/ladybird-assets.zip
             engine/UI/Android/build/helpers
             engine/UI/Android/build/prebuilt-jni
-          key: engine-${{ env.ENGINE_REF }}-${{ hashFiles('patch/engine.py', 'patch/clear_site.cpp.part', 'app/build.gradle.kts', 'pgo-profile/ladybird.proftext') }}
+          key: engine-${{ env.ENGINE_REF }}-${{ hashFiles('patch/engine.py', 'patch/clear_site.cpp.part', 'patch/cookies.cpp.part', 'app/build.gradle.kts', 'pgo-profile/ladybird.proftext') }}
 
       - name: Обновить список CT-логов
         working-directory: engine
         continue-on-error: true
         run: python3 UI/Android/update-ct-logs.py
+
+      - name: Скачать Eruda (консоль на странице)
+        working-directory: ${{ runner.temp }}
+        run: |
+          npm pack eruda@3.4.3
+          tar -xzf eruda-3.4.3.tgz -O package/eruda.js > "$GITHUB_WORKSPACE/engine/UI/Android/src/main/assets/eruda.js"
+          test -s "$GITHUB_WORKSPACE/engine/UI/Android/src/main/assets/eruda.js"
 
       - name: Собрать APK
         working-directory: engine/UI/Android

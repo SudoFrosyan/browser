@@ -10,17 +10,11 @@ import android.content.pm.PackageManager
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
-import android.app.DatePickerDialog
 import android.app.Dialog
-import android.content.ActivityNotFoundException
-import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
-import android.os.ParcelFileDescriptor
-import android.provider.OpenableColumns
 import android.text.InputType
 import android.text.format.DateUtils
 import android.view.Gravity
@@ -32,7 +26,6 @@ import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
-import android.webkit.MimeTypeMap
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -41,22 +34,28 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONArray
-import org.json.JSONObject
-import java.util.Locale
-import java.security.SecureRandom
 import java.io.File
-import java.util.zip.ZipFile
 
 class LadybirdActivity : Activity() {
-    private lateinit var store: Store
-    private lateinit var downloads: Downloads
-    private lateinit var settings: Settings
+    lateinit var store: Store
+        private set
+    lateinit var downloads: Downloads
+        private set
+    private lateinit var config: EngineConfig
+    val dialogs = PageDialogs(this)
+    val permissions = PermissionPrompts(this)
+    val links = ExternalLinks(this)
+    private val siteData = SiteData(this)
+    lateinit var settings: Settings
+        private set
     private var extensionButtons = emptyList<ExtensionButton>()
     private var extensionPopup: ExtensionPopup? = null
     private val extensionPrompts = HashMap<Long, AlertDialog>()
     private var reportedTabs = ""
     private val tabs = mutableListOf<Tab>()
     private var active: Tab? = null
+    val activeTab: Tab? get() = active
+    val openTabs: List<Tab> get() = tabs
     private var started = false
 
     private lateinit var content: FrameLayout
@@ -68,27 +67,27 @@ class LadybirdActivity : Activity() {
 
     private var tabList: Dialog? = null
     private var fullscreenTab: Tab? = null
-    private var filePickerTab: Tab? = null
 
     /** Загрузки, которые качает сам движок: DownloadManager о них не знает. */
-    private class EngineDownload(val name: String, val bytes: Long, val total: Long, val paused: Boolean)
-    private val engineDownloads = LinkedHashMap<Long, EngineDownload>()
-
-    private val externalLinks = HashMap<Long, Intent>()
-    private var nextExternalLink = 1L
+    class EngineDownload(val name: String, val bytes: Long, val total: Long, val paused: Boolean)
+    val engineDownloads = LinkedHashMap<Long, EngineDownload>()
 
     // ---------------------------------------------------------------- жизненный цикл
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         current = this
-        val resources = File(filesDir, "Lagom")
-        unpackResources(resources)
-        SystemCertificates.waitForRefresh()
         store = Store(this)
         downloads = Downloads(this)
         settings = Settings(this)
-        setUpEnvironment()
+        config = EngineConfig(this, settings)
+        val resources = File(filesDir, "Lagom")
+        config.unpackResources(resources)
+        SystemCertificates.waitForRefresh()
+        if (!environmentReady) {
+            environmentReady = true
+            config.setUpEnvironment { name, value -> nativeSetEnvironment(name, value) }
+        }
 
         if (isolated == null)
             isolated = IsolatedHelperService.Pool(applicationContext) { fd -> nativeAddIsolatedLauncher(fd) }
@@ -104,9 +103,10 @@ class LadybirdActivity : Activity() {
         }
         started = true
         SystemCertificates.refreshInBackground(File(filesDir, "cacert.pem"))
-        applySettings()
+        config.applySettings { nativeUpdateSettings(it) }
+        nativeSetUpgradesToHttps(settings.httpsOnly)
         setDarkMode(isNight)
-        WebViewImplementation.setMobileUserAgent(true)
+        WebViewImplementation.setMobileUserAgent(!settings.desktop)
 
         window.setDecorFitsSystemWindows(false)
         buildUi()
@@ -153,13 +153,14 @@ class LadybirdActivity : Activity() {
     }
 
     override fun onDestroy() {
-        permissionPrompts.keys.toList().forEach { cancelPermissionPrompt(it) }
+        permissions.cancelAll()
         if (current === this)
             current = null
         if (started) {
             tabList?.dismiss()
             tabs.forEach { it.close() }
             tabs.clear()
+            WebViewImplementation.clearPrivateBrowsingData()
         }
         super.onDestroy()
     }
@@ -189,48 +190,6 @@ class LadybirdActivity : Activity() {
             tab?.opener != null && tab.opener in tabs -> close(tab)
             else -> moveTaskToBack(true)
         }
-    }
-
-    /** Отчёт о неполадке: без root чужие логи не прочитать, поэтому приложение показывает свои. */
-    private fun showReport(title: String, finishAfter: Boolean = false) {
-        val report = StringBuilder()
-        report.appendLine("${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}, Android ${android.os.Build.VERSION.RELEASE}")
-
-        // Отчёты о падениях, которые пишет сам движок: сначала самые свежие.
-        val crashes = listOf(filesDir, cacheDir).asSequence()
-            .flatMap { it.walkTopDown() }
-            .filter { it.isFile && it.path.contains("CrashReports") }
-            .sortedByDescending { it.lastModified() }
-            .take(2)
-        for (file in crashes) {
-            report.appendLine("\n== ${file.name}")
-            report.appendLine(runCatching { file.readText().take(20000) }.getOrElse { it.toString() })
-        }
-        report.appendLine("\n== ladybird.log")
-        report.appendLine(runCatching { File(cacheDir, "ladybird.log").tail(20000) }.getOrElse { it.toString() })
-
-        val text = TextView(this).apply {
-            this.text = report
-            textSize = 11f
-            setTextIsSelectable(true)
-            setPadding(dp(16), dp(8), dp(16), dp(8))
-        }
-        AlertDialog.Builder(this)
-            .setTitle(title)
-            .setView(android.widget.ScrollView(this).apply { addView(text) })
-            .setPositiveButton("Скопировать") { _, _ -> copy(report.toString()) }
-            .setNegativeButton("Закрыть", null)
-            .setOnDismissListener { if (finishAfter) finish() }
-            .show()
-    }
-
-    /** Конец файла, не читая целиком: подробный лог бывает большим. */
-    private fun File.tail(bytes: Int): String = java.io.RandomAccessFile(this, "r").use { input ->
-        val start = (input.length() - bytes).coerceAtLeast(0)
-        val data = ByteArray((input.length() - start).toInt())
-        input.seek(start)
-        input.readFully(data)
-        String(data)
     }
 
     // ---------------------------------------------------------------- интерфейс
@@ -332,6 +291,11 @@ class LadybirdActivity : Activity() {
         counter.text = tabs.size.toString()
         if (!address.hasFocus())
             address.setText(Store.siteOf(tab.url) ?: tab.url)
+        // В приватной вкладке панель подкрашена, а клавиатуру просим не запоминать набранное.
+        bar.setBackgroundColor(if (tab.isPrivate) PRIVATE_TINT else 0)
+        address.hint = if (tab.isPrivate) "Приватная вкладка" else "Поиск или адрес"
+        address.imeOptions = EditorInfo.IME_ACTION_GO or EditorInfo.IME_FLAG_NO_EXTRACT_UI or
+            (if (tab.isPrivate) EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING else 0)
         progress.progress = tab.progress
         progress.visibility = if (tab.isLoading) View.VISIBLE else View.INVISIBLE
     }
@@ -348,7 +312,8 @@ class LadybirdActivity : Activity() {
     }
 
     fun pageVisited(tab: Tab) {
-        store.visit(tab.url, tab.title)
+        if (!tab.isPrivate)
+            store.visit(tab.url, tab.title)
     }
 
     fun isActive(tab: Tab): Boolean = tab === active
@@ -388,15 +353,15 @@ class LadybirdActivity : Activity() {
         reportTabs()
     }
 
-    private fun newTab() {
-        val tab = Tab(this)
+    private fun newTab(isPrivate: Boolean = false) {
+        val tab = Tab(this, isPrivate = isPrivate)
         tabs.add(tab)
         show(tab)
         address.requestFocus()
     }
 
-    private fun openInNewTab(url: String, opener: Tab? = null) {
-        val tab = Tab(this, opener = opener)
+    fun openInNewTab(url: String, opener: Tab? = null, isPrivate: Boolean = opener?.isPrivate == true) {
+        val tab = Tab(this, opener = opener, isPrivate = isPrivate)
         tabs.add(tab)
         show(tab)
         tab.load(url)
@@ -428,6 +393,9 @@ class LadybirdActivity : Activity() {
         val wasActive = tab === active
         tab.close()
         tabs.removeAt(index)
+        // Закрылась последняя приватная вкладка: куки и данные, набранные в них, больше не нужны.
+        if (tab.isPrivate && tabs.none { it.isPrivate })
+            WebViewImplementation.clearPrivateBrowsingData()
         if (wasActive) {
             active = null
             val next = tab.opener?.takeIf { it in tabs } ?: tabs.getOrNull(minOf(index, tabs.size - 1))
@@ -460,7 +428,7 @@ class LadybirdActivity : Activity() {
         screen = listScreen("Вкладки", {
             tabs.map { tab ->
                 Row(
-                    (if (tab === active) "● " else "") + tab.label,
+                    (if (tab === active) "● " else "") + (if (tab.isPrivate) "Приватная · " else "") + tab.label,
                     Store.siteOf(tab.url).orEmpty(),
                     open = { screen?.dismiss(); show(tab) },
                     remove = {
@@ -477,7 +445,9 @@ class LadybirdActivity : Activity() {
     }
 
     private fun saveTabs() {
-        store.saveTabs(tabs.map { SavedTab(it.url, it.title) }, tabs.indexOf(active))
+        // Приватные вкладки на диск не попадают.
+        val kept = tabs.filter { !it.isPrivate }
+        store.saveTabs(kept.map { SavedTab(it.url, it.title) }, kept.indexOf(active))
     }
 
     private fun openFromIntent(intent: Intent?) {
@@ -497,12 +467,18 @@ class LadybirdActivity : Activity() {
 
     private fun showMenu() {
         val items = listOf<Pair<String, () -> Unit>>(
-            "История" to ::showHistory,
-            "Загрузки" to ::showDownloads,
+            "Приватная вкладка" to { newTab(true) },
+            "История" to { open(HistoryActivity::class.java) },
+            "Загрузки" to { open(DownloadsActivity::class.java) },
             "Расширения" to ::showExtensions,
-            "Разрешения сайтов" to ::showSitePermissions,
-            "Удалить данные" to ::showDeleteData,
-            "Настройки" to ::showSettings,
+            "Куки" to { open(CookiesActivity::class.java) },
+            "Разрешения сайтов" to { open(SitePermissionsActivity::class.java) },
+            "Удалить данные" to siteData::ask,
+            "Открыть в другом приложении" to { active?.url?.takeIf { Store.isWeb(it) }?.let { links.openOutside(it) }; Unit },
+            "Режим ПК: ${if (settings.desktop) "вкл" else "выкл"}" to ::toggleDesktop,
+            "Масштаб" to ::showZoom,
+            "Консоль" to ::openConsole,
+            "Настройки" to { open(SettingsActivity::class.java) },
             "Лог движка" to { showReport("Лог движка") },
         )
         val popup = PopupMenu(this, menuButton)
@@ -514,117 +490,48 @@ class LadybirdActivity : Activity() {
         popup.show()
     }
 
-    // ---------------------------------------------------------------- настройки
+    private fun open(screen: Class<out ScreenActivity>) = startActivity(Intent(this, screen))
 
-    private fun showSettings() {
-        var screen: Dialog? = null
-        fun toggle(title: String, on: Boolean, about: String, change: () -> Unit) =
-            Row("$title: ${if (on) "вкл" else "выкл"}", about, open = {
-                change()
-                screen?.dismiss()
-                showSettings()
-            }, remove = null)
-        val gpuWarning = if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.R) " На этом Android GPU может давать серый экран." else ""
-        screen = listScreen("Настройки", {
-            listOfNotNull(
-                Row("Приватность и отпечаток", "Шум в canvas, WebGL и звуке, WebRTC, свои значения", open = ::showPrivacy, remove = null),
-                Row("Отрисовка: ${if (settings.cpuPainting) "процессор" else "GPU"}", "Нажми, чтобы сменить.$gpuWarning", open = {
-                    settings.cpuPainting = !settings.cpuPainting
-                    screen?.dismiss()
-                    showSettings()
-                }, remove = null),
-                if (settings.cpuPainting) null else toggle("GPU без песочницы", settings.unsandboxedGpu,
-                    "Только если GPU даёт серый экран. Вредный сайт сможет добраться до куки и паролей") {
-                    settings.unsandboxedGpu = !settings.unsandboxedGpu
-                },
-                toggle("JIT", settings.jit, "Быстрее JavaScript, но слабее защита от вредных сайтов") {
-                    settings.jit = !settings.jit
-                },
-                toggle("WebGL", settings.webgl, "3D в браузере. Без него тяжёлые сайты могут быть легче") {
-                    settings.webgl = !settings.webgl
-                },
-                toggle("Видео AV1", settings.av1, "Выключено: сайты отдают VP9 или H.264, которые декодирует сам телефон") {
-                    settings.av1 = !settings.av1
-                },
-                toggle("Экономить память", settings.saveMemory, "Выгружать фоновые вкладки. Действует сразу") {
-                    settings.saveMemory = !settings.saveMemory
-                },
-                toggle("Подробный лог", settings.debugLog, "Без него движок чуть быстрее") {
-                    settings.debugLog = !settings.debugLog
-                },
-                toggle("DevTools", settings.devTools,
-                    "Сервер Firefox DevTools на порту 6000. Пока включён, к нему может подключиться любое приложение на телефоне") {
-                    settings.devTools = !settings.devTools
-                },
-            )
-        }, "Перезапустить и применить", ::restart)
+    /** Открывает адрес в текущей вкладке. */
+    fun openHere(url: String) {
+        active?.let { it.load(url); show(it) }
     }
 
-    private fun showPrivacy() {
-        var screen: Dialog? = null
-        fun reopen() {
-            screen?.dismiss()
-            showPrivacy()
-        }
-        fun toggle(title: String, on: Boolean, about: String, change: () -> Unit) =
-            Row("$title: ${if (on) "вкл" else "выкл"}", about, open = {
-                change()
-                reopen()
-            }, remove = null)
-        screen = listScreen("Приватность", {
-            listOf(
-                toggle("Шум в canvas", settings.noiseCanvas, "Незаметно меняет пиксели, которые читает сайт") {
-                    settings.noiseCanvas = !settings.noiseCanvas
-                },
-                toggle("Шум в WebGL", settings.noiseWebgl, "То же для 3D-картинки") {
-                    settings.noiseWebgl = !settings.noiseWebgl
-                },
-                toggle("Шум в звуке", settings.noiseAudio, "Неслышимо меняет отпечаток аудио") {
-                    settings.noiseAudio = !settings.noiseAudio
-                },
-                toggle("Скрыть видеочип", settings.hideGpu, "Вместо модели GPU сайт получает общее название") {
-                    settings.hideGpu = !settings.hideGpu
-                },
-                Row("WebRTC: ${settings.webrtc.title}", settings.webrtc.about, open = {
-                    settings.webrtc = WebRtc.entries[(settings.webrtc.ordinal + 1) % WebRtc.entries.size]
-                    reopen()
-                }, remove = null),
-            ) + Fingerprint.entries.map { field ->
-                val value = settings.fingerprint(field)
-                Row("${field.title}: ${if (value.isEmpty()) "настоящее" else "своё"}", value.ifEmpty { "Нажми, чтобы задать" },
-                    open = { editFingerprint(field, ::reopen) }, remove = null)
-            }
-        }, "Перезапустить и применить", ::restart)
+    // ---------------------------------------------------------------- страница
+
+    private fun toggleDesktop() {
+        settings.desktop = !settings.desktop
+        WebViewImplementation.setMobileUserAgent(!settings.desktop)
+        tabs.forEach { it.view?.desktopLayout = settings.desktop }
+        active?.view?.impl?.reload()
     }
 
-    private fun editFingerprint(field: Fingerprint, changed: () -> Unit) {
-        val input = EditText(this).apply {
-            setText(settings.fingerprint(field))
-            hint = field.example
-            isSingleLine = true
-        }
-        AlertDialog.Builder(this)
-            .setTitle(field.title)
-            .setView(input)
-            .setPositiveButton("Сохранить") { _, _ ->
-                val value = input.text.toString().trim()
-                if (value.isEmpty() || field.accepts(value)) {
-                    settings.setFingerprint(field, value)
-                    changed()
-                } else {
-                    Toast.makeText(this, "Не подходит. Пример: ${field.example}", Toast.LENGTH_LONG).show()
-                }
-            }
-            .setNeutralButton("Настоящее") { _, _ ->
-                settings.setFingerprint(field, "")
-                changed()
-            }
-            .setNegativeButton("Отмена", null)
+    /** Масштаб страницы: щипок не уменьшает меньше исходного, а этот перестраивает страницу. */
+    private fun showZoom() {
+        val view = active?.view ?: return
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Масштаб")
+            .setPositiveButton("Крупнее", null)
+            .setNegativeButton("Мельче", null)
+            .setNeutralButton("Сброс", null)
             .show()
+        // Свои обработчики, чтобы окно не закрывалось после каждого нажатия.
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { view.impl.zoom(1) }
+        dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener { view.impl.zoom(-1) }
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener { view.impl.zoom(0) }
+    }
+
+    /** Eruda: консоль, элементы, сеть и хранилище прямо на странице. Пропадает после перезагрузки. */
+    private fun openConsole() {
+        val view = active?.view ?: return
+        val source = assets.open("eruda.js").bufferedReader().use { it.readText() }
+        // define и module спрятаны, чтобы библиотека не ушла в загрузчик модулей самой страницы.
+        val script = "(function(){var define,module,exports;if(!window.eruda){$source\n;eruda.init()}eruda.show()})();void 0"
+        view.loadURL("javascript:" + Uri.encode(script))
     }
 
     /** Переменные окружения движок читает один раз, поэтому нужен новый процесс. */
-    private fun restart() {
+    fun restart() {
         saveTabs()
         startActivity(Intent(this, LadybirdActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
         Runtime.getRuntime().exit(0)
@@ -677,337 +584,31 @@ class LadybirdActivity : Activity() {
 
     /** Расширениям нужно знать, какие вкладки есть и какая открыта. */
     private fun reportTabs() {
-        val viewIds = tabs.map { it.view?.impl?.takeIf { impl -> impl.isInitialized }?.viewId ?: -1L }.toLongArray()
-        val current = tabs.indexOf(active)
+        // Расширения приватных вкладок не видят.
+        val visible = tabs.filter { !it.isPrivate }
+        val viewIds = visible.map { it.view?.impl?.takeIf { impl -> impl.isInitialized }?.viewId ?: -1L }.toLongArray()
+        val current = visible.indexOf(active)
         val summary = "${viewIds.joinToString()}|$current"
-        if (tabs.isEmpty() || summary == reportedTabs)
+        if (visible.isEmpty() || summary == reportedTabs)
             return
         reportedTabs = summary
         nativeReportWindow(1L, false, current >= 0, false, viewIds, current, content.width, content.height)
     }
 
-    private fun showHistory() {
-        var screen: Dialog? = null
-        screen = listScreen("История", {
-            store.history.map { visit ->
-                Row(
-                    visit.title.ifBlank { visit.url },
-                    "${Store.siteOf(visit.url).orEmpty()} · ${DateUtils.getRelativeTimeSpanString(visit.time)}",
-                    open = {
-                        screen?.dismiss()
-                        active?.let { it.load(visit.url); show(it) }
-                    },
-                    remove = { store.forget { it === visit } },
-                )
-            }
-        })
-    }
-
-    private fun showDownloads() {
-        listScreen("Загрузки", { downloadRows() }, refreshMillis = 1000)
-    }
-
-    private fun downloadRows(): List<Row> {
-        val running = engineDownloads.map { (id, d) ->
-            val done = Downloads.size(d.bytes)
-            val size = if (d.total > 0) "$done из ${Downloads.size(d.total)}" else done
-            Row(
-                d.name,
-                if (d.paused) "Пауза, нажми чтобы продолжить · $size" else size,
-                open = { if (d.paused) nativeResumeDownload(id) },
-                remove = {
-                    nativeCancelDownload(id)
-                    engineDownloads.remove(id)
-                },
-            )
-        }
-        val others = downloads.entries.map { entry ->
-            val state = downloads.state(entry)
-            val subtitle = when {
-                state == null -> "Файл удалён"
-                state.failed -> "Ошибка загрузки"
-                state.done -> "Готово"
-                state.total > 0 -> "${Downloads.size(state.bytes)} из ${Downloads.size(state.total)}"
-                else -> Downloads.size(state.bytes)
-            }
-            Row(
-                entry.name,
-                subtitle,
-                open = {
-                    if (state?.done == true && !downloads.open(entry))
-                        Toast.makeText(this, "Нечем открыть файл", Toast.LENGTH_SHORT).show()
-                },
-                remove = {
-                    // Идущую отменяем сразу, готовый файл удаляем только после вопроса.
-                    if (state?.done == true)
-                        confirm("Удалить файл ${entry.name}?") { downloads.delete(entry) }
-                    else
-                        downloads.delete(entry)
-                },
-            )
-        }
-        return running + others
-    }
-
-    private fun confirm(question: String, action: () -> Unit) {
-        AlertDialog.Builder(this)
-            .setTitle(question)
-            .setPositiveButton("Удалить") { _, _ -> action() }
-            .setNegativeButton("Отмена", null)
-            .show()
-    }
-
-    private fun showDeleteData() {
-        AlertDialog.Builder(this)
-            .setTitle("Удалить данные")
-            .setItems(arrayOf("Текущего сайта", "Выбрать сайт", "Вообще все")) { _, which ->
-                when (which) {
-                    0 -> {
-                        val site = active?.let { Store.siteOf(it.url) }
-                        if (site == null)
-                            Toast.makeText(this, "Сайт не открыт", Toast.LENGTH_SHORT).show()
-                        else
-                            confirm("Удалить данные $site?") { deleteSite(site) }
-                    }
-                    1 -> chooseSite()
-                    else -> confirm("Удалить всё: куки, данные сайтов, кэш и историю?") { deleteEverything() }
-                }
-            }
-            .show()
-    }
-
-    private fun knownUrls(): List<String> = store.history.map { it.url } + tabs.map { it.url }
-
-    private fun chooseSite() {
-        val sites = knownUrls().mapNotNull { Store.siteOf(it) }.distinct().sorted()
-        if (sites.isEmpty()) {
-            Toast.makeText(this, "Список сайтов пуст", Toast.LENGTH_SHORT).show()
-            return
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Выбрать сайт")
-            .setItems(sites.toTypedArray()) { _, i -> confirm("Удалить данные ${sites[i]}?") { deleteSite(sites[i]) } }
-            .show()
-    }
-
-    private fun deleteSite(site: String) {
-        fun matches(url: String): Boolean {
-            val other = Store.siteOf(url) ?: return false
-            return other == site || other.endsWith(".$site")
-        }
-        val origins = mutableSetOf("https://$site", "https://www.$site", "http://$site", "http://www.$site")
-        knownUrls().filter { matches(it) }.forEach {
-            val uri = Uri.parse(it)
-            origins.add("${uri.scheme}://${uri.encodedAuthority}")
-        }
-        // Отдельной операции в протоколе нет: patch/apply.py ловит это имя в C++.
-        origins.forEach { nativeSetSitePermissionDecision(it, "clear-site-data", "") }
-        sitePermissionDecisions().filter { Store.siteOf(it.origin) == site }
-            .forEach { nativeSetSitePermissionDecision(it.origin, it.permission, "") }
-        store.forget { matches(it.url) }
-        tabs.filter { matches(it.url) }.forEach { it.view?.impl?.reload() }
-    }
-
-    private fun deleteEverything() {
-        nativeClearBrowsingData(0L, true, true, true)
-        sitePermissionDecisions().forEach { nativeSetSitePermissionDecision(it.origin, it.permission, "") }
-        store.forget { true }
-        active?.view?.impl?.reload()
-    }
-
-    // ---------------------------------------------------------------- то, что просит страница
-
-    fun contextMenu(tab: Tab, kind: Int, url: String?) {
-        val view = tab.view ?: return
-        val items = mutableListOf<Pair<String, () -> Unit>>()
-        if (kind == WebViewImplementation.CONTEXT_MENU_EDITABLE) {
-            items.add("Вставить" to { view.impl.paste() })
-            val selected = url
-            if (!selected.isNullOrEmpty())
-                items.add("Копировать" to { copy(selected) })
-            items.add("Выделить всё" to { view.impl.selectAll() })
-            if (view.autofill.canRequest)
-                items.add("Автозаполнение" to { view.autofill.request() })
-        } else if (url != null && kind != WebViewImplementation.CONTEXT_MENU_PAGE) {
-            items.add("Открыть в новой вкладке" to { openInNewTab(url, tab) })
-            items.add("Скачать" to { askDownload(url, "", "", tab.url) })
-            items.add("Копировать ссылку" to { copy(url) })
-            items.add("Поделиться" to {
-                val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, url)
-                startActivity(Intent.createChooser(send, null))
-            })
-        } else {
-            return
-        }
-        AlertDialog.Builder(this)
-            .setItems(items.map { it.first }.toTypedArray()) { _, i -> items[i].second() }
-            .show()
-    }
-
-    private fun askDownload(url: String, disposition: String, mimeType: String, referrer: String) {
-        val name = Downloads.fileName(url, disposition, mimeType)
-        AlertDialog.Builder(this)
-            .setTitle("Скачать $name?")
-            .setPositiveButton("Скачать") { _, _ ->
-                try {
-                    downloads.start(url, name, mimeType, WebViewImplementation.userAgent(true), referrer)
-                    Toast.makeText(this, "Загрузка началась", Toast.LENGTH_SHORT).show()
-                } catch (e: Exception) {
-                    Toast.makeText(this, "Не удалось скачать: ${e.message}", Toast.LENGTH_LONG).show()
-                }
-            }
-            .setNegativeButton("Отмена", null)
-            .show()
-    }
-
-    // Движок ждёт ответа на каждый диалог. Диалоги фоновых вкладок закрываются сразу, чтобы одна
-    // страница не могла выдать свой диалог за диалог другой.
-
-    fun pageAlert(tab: Tab, message: String) {
-        if (tab !== active) {
-            tab.view?.impl?.alertClosed()
-            return
-        }
-        AlertDialog.Builder(this)
-            .setTitle(Store.siteOf(tab.url))
-            .setMessage(message)
-            .setPositiveButton("OK", null)
-            .setOnDismissListener { tab.view?.impl?.alertClosed() }
-            .show()
-    }
-
-    fun pageConfirm(tab: Tab, message: String) {
-        if (tab !== active) {
-            tab.view?.impl?.confirmClosed(false)
-            return
-        }
-        var accepted = false
-        AlertDialog.Builder(this)
-            .setTitle(Store.siteOf(tab.url))
-            .setMessage(message)
-            .setPositiveButton("OK") { _, _ -> accepted = true }
-            .setNegativeButton("Отмена", null)
-            .setOnDismissListener { tab.view?.impl?.confirmClosed(accepted) }
-            .show()
-    }
-
-    fun pagePrompt(tab: Tab, message: String, default: String) {
-        if (tab !== active) {
-            tab.view?.impl?.promptClosed(null)
-            return
-        }
-        askText(message, default) { tab.view?.impl?.promptClosed(it) }
-    }
-
-    private fun askText(title: String, initial: String, answer: (String?) -> Unit) {
-        val input = EditText(this).apply { setText(initial) }
-        var result: String? = null
-        AlertDialog.Builder(this)
-            .setTitle(title)
-            .setView(input)
-            .setPositiveButton("OK") { _, _ -> result = input.text.toString() }
-            .setNegativeButton("Отмена", null)
-            .setOnDismissListener { answer(result) }
-            .show()
-    }
-
-    fun pageSelect(tab: Tab, labels: Array<String>, ids: IntArray, enabled: BooleanArray, selectedIndex: Int) {
-        var chosen = -1
-        AlertDialog.Builder(this)
-            .setSingleChoiceItems(labels, selectedIndex) { dialog, which ->
-                if (enabled[which]) {
-                    chosen = ids[which]
-                    dialog.dismiss()
-                }
-            }
-            .setOnDismissListener { tab.view?.impl?.selectDropdownClosed(chosen) }
-            .show()
-    }
-
-    fun pageColor(tab: Tab, color: Int) {
-        askText("Цвет (#RRGGBB)", "#%06x".format(color and 0xffffff)) { text ->
-            val picked = text?.let { runCatching { android.graphics.Color.parseColor(it.trim()) }.getOrNull() }
-            tab.view?.impl?.colorPickerClosed(picked)
-        }
-    }
-
-    fun pageDate(tab: Tab, type: String, value: String) {
-        if (type != "date") {
-            askText("Значение поля ($type)", value) { tab.view?.impl?.datePickerClosed(it) }
-            return
-        }
-        val initial = runCatching { java.time.LocalDate.parse(value) }.getOrDefault(java.time.LocalDate.now())
-        var picked: String? = null
-        val dialog = DatePickerDialog(this, { _, year, month, day ->
-            picked = "%04d-%02d-%02d".format(java.util.Locale.ROOT, year, month + 1, day)
-        }, initial.year, initial.monthValue - 1, initial.dayOfMonth)
-        dialog.setOnDismissListener { tab.view?.impl?.datePickerClosed(picked) }
-        dialog.show()
-    }
-
-    fun pageFiles(tab: Tab, types: Array<String>, multiple: Boolean) {
-        if (filePickerTab != null) {
-            tab.view?.impl?.filePickerClosed(emptyArray(), IntArray(0))
-            return
-        }
-        val mimeTypes = types.map {
-            if (it.startsWith(".")) MimeTypeMap.getSingleton().getMimeTypeFromExtension(it.drop(1).lowercase()) ?: "*/*" else it
-        }.distinct()
-        val intent = Intent(Intent.ACTION_GET_CONTENT)
-            .addCategory(Intent.CATEGORY_OPENABLE)
-            .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, multiple)
-        intent.type = if (mimeTypes.size == 1) mimeTypes[0] else "*/*"
-        if (mimeTypes.size > 1)
-            intent.putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes.toTypedArray())
-        filePickerTab = tab
-        try {
-            startActivityForResult(intent, PICK_FILES)
-        } catch (e: ActivityNotFoundException) {
-            filePickerTab = null
-            tab.view?.impl?.filePickerClosed(emptyArray(), IntArray(0))
-        }
-    }
-
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        if (requestCode == PICK_EXTENSION) {
+        if (requestCode == PICK_EXTENSION)
             data?.data?.takeIf { resultCode == RESULT_OK }?.let { installExtension(it) }
-            return
-        }
-        if (requestCode != PICK_FILES)
-            return
-        val tab = filePickerTab ?: return
-        filePickerTab = null
-        val uris = mutableListOf<Uri>()
-        if (resultCode == RESULT_OK && data != null) {
-            val clip = data.clipData
-            if (clip != null)
-                (0 until clip.itemCount).mapNotNullTo(uris) { clip.getItemAt(it).uri }
-            else
-                data.data?.let { uris.add(it) }
-        }
-        val names = mutableListOf<String>()
-        val descriptors = mutableListOf<Int>()
-        for (uri in uris) {
-            val descriptor = runCatching { contentResolver.openFileDescriptor(uri, "r")?.detachFd() }.getOrNull() ?: continue
-            names.add(fileNameOf(uri))
-            descriptors.add(descriptor)
-        }
-        val impl = tab.view?.impl
-        if (impl == null)
-            descriptors.forEach { ParcelFileDescriptor.adoptFd(it).close() }
-        else
-            impl.filePickerClosed(names.toTypedArray(), descriptors.toIntArray())
+        else if (requestCode == PageDialogs.PICK_FILES)
+            dialogs.onFilesPicked(resultCode, data)
     }
 
-    private fun fileNameOf(uri: Uri): String {
-        val name = runCatching {
-            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
-                if (it.moveToFirst()) it.getString(0) else null
-            }
-        }.getOrNull()
-        return name ?: "file"
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        this.permissions.onResult(requestCode, grantResults)
     }
+
+    // ---------------------------------------------------------------- полный экран
 
     fun fullscreen(tab: Tab, enter: Boolean) {
         if (!enter) {
@@ -1044,110 +645,6 @@ class LadybirdActivity : Activity() {
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
-    private fun copy(text: String) {
-        getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("", text))
-    }
-
-    // ---------------------------------------------------------------- настройки движка
-
-    /** Постоянные настройки. Движок хранит их сам и принимает изменения как JSON. */
-    private fun applySettings() {
-        val lists = JSONArray()
-        for ((name, number) in listOf("adguardRussian" to 1, "adguardMobile" to 11)) {
-            lists.put(JSONObject().put("identifier", name).put("enabled", true)
-                .put("url", "https://filters.adtidy.org/extension/ublock/filters/$number.txt"))
-        }
-        val blockers = JSONObject()
-            .put("enabled", true)
-            .put("builtInLists", JSONObject().put("easyList", true).put("easyPrivacy", true))
-            .put("customSubscriptions", lists)
-        fun background(updates: Boolean) = JSONObject()
-            .put("enabled", true)
-            .put("features", JSONObject().put("contentBlockerSubscriptionUpdates", updates))
-        nativeUpdateSettings(JSONObject()
-            // Без этого движок при каждом запуске стирает сессионные куки и сайты разлогинивают.
-            .put("restorePreviousSession", true)
-            .put("globalPrivacyControl", true)
-            // Движок хранит языки сам, поэтому без своего значения отправляем системные, иначе останутся старые.
-            .put("languages", JSONArray(browserLanguages()))
-            .put("contentBlockers", blockers)
-            .put("backgroundNetworking", background(false))
-            .toString())
-        // Движок ищет списки для скачивания, когда обновления включаются.
-        nativeUpdateSettings(JSONObject().put("backgroundNetworking", background(true)).toString())
-    }
-
-    private fun browserLanguages(): List<String> =
-        settings.fingerprint(Fingerprint.LANGUAGES).split(',').map { it.trim() }.filter { it.isNotEmpty() }.ifEmpty {
-            val system = Locale.getDefault()
-            listOf(system.toLanguageTag(), system.language).distinct()
-        }
-
-    /** Защиты, с которыми стартуют процессы движка. Задаются до его запуска. */
-    private fun setUpEnvironment() {
-        if (environmentReady)
-            return
-        environmentReady = true
-        nativeSetEnvironment("LADYBIRD_CT_LOGS", File(filesDir, "ct-logs.cnf").absolutePath)
-        nativeSetEnvironment("LADYBIRD_GUARD_LOCAL_NETWORK", "1")
-        val jit = settings.jit
-        nativeSetEnvironment("LADYBIRD_FORBID_NEW_EXECUTABLE_MEMORY", if (jit) null else "1")
-        nativeSetEnvironment("LIBWASM_JIT", if (jit) null else "off")
-        // Больше двух потоков компиляции не помещаются в адресное пространство части телефонов.
-        nativeSetEnvironment("LIBJS_JIT", if (jit) "compile-threads=2" else "off")
-        nativeSetEnvironment("LADYBIRD_FORCE_CPU_PAINTING", if (settings.cpuPainting) "1" else null)
-        nativeSetEnvironment("LADYBIRD_UNSANDBOXED_GPU", if (!settings.cpuPainting && settings.unsandboxedGpu) "1" else null)
-        nativeSetEnvironment("LADYBIRD_DISABLE_WEBGL", if (settings.webgl) null else "1")
-        nativeSetEnvironment("LADYBIRD_DEBUG_LOG", if (settings.debugLog) "1" else null)
-        nativeSetEnvironment("LADYBIRD_DISABLE_AV1", if (settings.av1) null else "1")
-        nativeSetEnvironment("LADYBIRD_DEVTOOLS", if (settings.devTools) "1" else null)
-
-        // Зерно шума новое при каждом запуске.
-        val random = SecureRandom()
-        fun seed(on: Boolean) = if (on) (random.nextLong() ushr 1).toString() else null
-        nativeSetEnvironment("LADYBIRD_NOISE_CANVAS", seed(settings.noiseCanvas))
-        nativeSetEnvironment("LADYBIRD_NOISE_WEBGL", seed(settings.noiseWebgl))
-        nativeSetEnvironment("LADYBIRD_NOISE_AUDIO", seed(settings.noiseAudio))
-        nativeSetEnvironment("LADYBIRD_WEBRTC_HIDE_IP", if (settings.webrtc == WebRtc.HIDE_IP) "1" else null)
-        nativeSetEnvironment("LADYBIRD_DISABLE_WEBRTC", if (settings.webrtc == WebRtc.OFF) "1" else null)
-        fun own(field: Fingerprint) = settings.fingerprint(field).ifEmpty { null }
-        nativeSetEnvironment("LADYBIRD_USER_AGENT", own(Fingerprint.USER_AGENT))
-        nativeSetEnvironment("LADYBIRD_TIMEZONE", own(Fingerprint.TIMEZONE))
-        nativeSetEnvironment("LADYBIRD_CORES", own(Fingerprint.CORES))
-        nativeSetEnvironment("LADYBIRD_SCREEN", own(Fingerprint.SCREEN))
-        nativeSetEnvironment("LADYBIRD_GL_VENDOR", own(Fingerprint.GL_VENDOR) ?: if (settings.hideGpu) "WebKit" else null)
-        nativeSetEnvironment("LADYBIRD_GL_RENDERER", own(Fingerprint.GL_RENDERER) ?: if (settings.hideGpu) "WebKit WebGL" else null)
-    }
-
-    /** Распаковывает ресурсы движка из APK после установки или обновления. */
-    private fun unpackResources(root: File) {
-        val certificates = File(filesDir, "cacert.pem")
-        if (!certificates.exists())
-            SystemCertificates.write(certificates)
-        val version = packageManager.getPackageInfo(packageName, 0).lastUpdateTime.toString()
-        val stamp = File(root, ".version")
-        if (stamp.exists() && stamp.readText() == version)
-            return
-        root.deleteRecursively()
-        root.mkdirs()
-        val archive = File(cacheDir, "ladybird-assets.zip")
-        assets.open("ladybird-assets.zip").use { input -> archive.outputStream().use { input.copyTo(it) } }
-        ZipFile(archive).use { zip ->
-            for (entry in zip.entries()) {
-                val file = File(root, entry.name)
-                if (entry.isDirectory || !file.canonicalPath.startsWith(root.canonicalPath + File.separator))
-                    continue
-                file.parentFile?.mkdirs()
-                zip.getInputStream(entry).use { input -> file.outputStream().use { input.copyTo(it) } }
-            }
-        }
-        archive.delete()
-        resources.openRawResource(R.raw.ct_logs).use { input ->
-            File(filesDir, "ct-logs.cnf").outputStream().use { input.copyTo(it) }
-        }
-        stamp.writeText(version)
-    }
-
     // ---------------------------------------------------------------- вызовы из C++
     // Имена и сигнатуры проверяются движком при запуске: все методы должны существовать.
 
@@ -1156,7 +653,7 @@ class LadybirdActivity : Activity() {
     }
 
     private fun openUrlInNewTabFromHub(url: String, activate: Boolean, isPrivate: Boolean) {
-        val tab = Tab(this, url)
+        val tab = Tab(this, url, isPrivate = isPrivate)
         tabs.add(tab)
         if (activate) {
             show(tab)
@@ -1167,7 +664,7 @@ class LadybirdActivity : Activity() {
     }
 
     private fun setClipboardText(text: String) {
-        copy(text)
+        copyText(text)
     }
 
     private fun clipboardText(): String {
@@ -1230,34 +727,15 @@ class LadybirdActivity : Activity() {
 
     // Ссылки tel:, mailto:, tg: и подобные, которые открывают другие приложения.
 
-    private fun externalIntent(url: String): Intent? {
-        val scheme = Uri.parse(url).scheme?.lowercase() ?: return null
-        if (scheme in setOf("http", "https", "file", "content", "intent", "data", "javascript", "about"))
-            return null
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE)
-        return if (intent.resolveActivity(packageManager) != null) intent else null
-    }
-
     private fun onResolveExternalUrl(requestId: Long, url: String) {
-        val intent = externalIntent(url)
-        if (intent == null) {
-            nativeExternalUrlHandlerResolved(requestId, -1, "")
-            return
-        }
-        val handler = nextExternalLink++
-        externalLinks[handler] = intent
-        nativeExternalUrlHandlerResolved(requestId, handler, "другое приложение")
+        nativeExternalUrlHandlerResolved(requestId, links.resolve(url), "другое приложение")
     }
 
     private fun onLaunchExternalUrl(handler: Long, requestId: Long, url: String) {
-        val intent = externalLinks[handler] ?: externalIntent(url)
-        val launched = intent != null && runCatching { startActivity(intent) }.isSuccess
-        nativeExternalUrlLaunched(requestId, launched)
+        nativeExternalUrlLaunched(requestId, links.launch(handler, url))
     }
 
-    private fun onReleaseExternalUrlHandler(handler: Long) {
-        externalLinks.remove(handler)
-    }
+    private fun onReleaseExternalUrlHandler(handler: Long) = links.release(handler)
 
     private fun onConfirmExternalUrl(viewId: Long, answerId: Long, url: String, initiator: String, applicationName: String,
         isPrivate: Boolean) {
@@ -1272,98 +750,6 @@ class LadybirdActivity : Activity() {
     }
 
     // ---------------------------------------------------------------- разрешения сайтов
-
-    private val permissionPrompts = HashMap<Tab, AlertDialog>()
-    private var androidRequest: ((Boolean) -> Unit)? = null
-    private val waitingAndroidRequests = ArrayDeque<Pair<Array<String>, (Boolean) -> Unit>>()
-
-    fun askPermission(tab: Tab, answerId: Long, permission: Int, origin: String, systemDenied: Boolean) {
-        // Фоновая вкладка не должна выдавать свой вопрос за вопрос той, что на экране.
-        if (tab !== active) {
-            tab.view?.impl?.answerPermissionRequest(answerId, WebViewImplementation.PROMPT_DISMISSED)
-            return
-        }
-        val site = Store.siteOf(origin) ?: origin
-        val what = when (permission) {
-            WebViewImplementation.PERMISSION_CAMERA -> "камеру"
-            WebViewImplementation.PERMISSION_GEOLOCATION -> "местоположение"
-            WebViewImplementation.PERMISSION_MICROPHONE -> "микрофон"
-            else -> "уведомления"
-        }
-        var outcome = WebViewImplementation.PROMPT_DISMISSED
-        val builder = AlertDialog.Builder(this).setTitle(site)
-        if (systemDenied) {
-            builder.setMessage("Сайту нужен доступ ($what), но приложению он запрещён в настройках Android.")
-                .setPositiveButton("Настройки") { _, _ -> openAppSettings() }
-                .setNegativeButton("Закрыть", null)
-        } else {
-            builder.setMessage("Разрешить сайту $what?")
-                .setPositiveButton("Разрешить") { _, _ -> outcome = WebViewImplementation.PROMPT_ALLOW_ALWAYS }
-                .setNegativeButton("Запретить") { _, _ -> outcome = WebViewImplementation.PROMPT_BLOCK }
-            if (permission != WebViewImplementation.PERMISSION_NOTIFICATIONS)
-                builder.setNeutralButton("Только сейчас") { _, _ -> outcome = WebViewImplementation.PROMPT_ALLOW_ONCE }
-        }
-        val dialog = builder.create()
-        dialog.setOnDismissListener {
-            permissionPrompts.remove(tab, dialog)
-            val allowed = outcome == WebViewImplementation.PROMPT_ALLOW_ALWAYS || outcome == WebViewImplementation.PROMPT_ALLOW_ONCE
-            if (!allowed) {
-                tab.view?.impl?.answerPermissionRequest(answerId, outcome)
-            } else {
-                // Местоположение и микрофон у Android спрашиваются, когда сайт ими впервые воспользуется.
-                val needed = when {
-                    permission == WebViewImplementation.PERMISSION_CAMERA -> arrayOf(Manifest.permission.CAMERA)
-                    permission == WebViewImplementation.PERMISSION_NOTIFICATIONS && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ->
-                        arrayOf(Manifest.permission.POST_NOTIFICATIONS)
-                    else -> emptyArray()
-                }
-                withAndroidPermission(needed) { granted ->
-                    tab.view?.impl?.answerPermissionRequest(answerId, if (granted) outcome else WebViewImplementation.PROMPT_DISMISSED)
-                }
-            }
-        }
-        permissionPrompts[tab] = dialog
-        dialog.show()
-        // Чтобы страница не подставила вопрос под палец в момент нажатия.
-        val buttons = listOfNotNull(dialog.getButton(AlertDialog.BUTTON_POSITIVE), dialog.getButton(AlertDialog.BUTTON_NEUTRAL))
-        buttons.forEach { it.isEnabled = false }
-        content.postDelayed({ buttons.forEach { it.isEnabled = true } }, 600)
-    }
-
-    fun cancelPermissionPrompt(tab: Tab) {
-        val dialog = permissionPrompts.remove(tab) ?: return
-        dialog.setOnDismissListener(null)
-        dialog.dismiss()
-    }
-
-    private fun openAppSettings() {
-        runCatching {
-            startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
-        }
-    }
-
-    private fun withAndroidPermission(permissions: Array<String>, then: (Boolean) -> Unit) {
-        if (permissions.isEmpty() || permissions.any { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }) {
-            then(true)
-            return
-        }
-        if (androidRequest != null) {
-            waitingAndroidRequests.addLast(permissions to then)
-            return
-        }
-        androidRequest = then
-        requestPermissions(permissions, ASK_ANDROID)
-    }
-
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode != ASK_ANDROID)
-            return
-        val then = androidRequest ?: return
-        androidRequest = null
-        then(grantResults.any { it == PackageManager.PERMISSION_GRANTED })
-        waitingAndroidRequests.removeFirstOrNull()?.let { (next, callback) -> withAndroidPermission(next, callback) }
-    }
 
     private val geolocation: Geolocation
         get() = sharedGeolocation ?: Geolocation(applicationContext, object : Geolocation.Callbacks {
@@ -1381,7 +767,7 @@ class LadybirdActivity : Activity() {
 
             override fun requestPermission(): Boolean {
                 val activity = current ?: return false
-                activity.withAndroidPermission(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)) {
+                activity.permissions.withAndroidPermission(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)) {
                     sharedGeolocation?.onPermissionResult(it)
                 }
                 return true
@@ -1411,7 +797,7 @@ class LadybirdActivity : Activity() {
     private fun capturePermission(device: Int) = if (device == 1) Manifest.permission.CAMERA else Manifest.permission.RECORD_AUDIO
 
     private fun onCaptureAuthorizationRequest(device: Int) {
-        withAndroidPermission(arrayOf(capturePermission(device))) { granted ->
+        permissions.withAndroidPermission(arrayOf(capturePermission(device))) { granted ->
             if (!granted)
                 captureDenied[device] = true
             nativeCaptureAuthorizationChanged(device, captureAuthorization(device))
@@ -1431,9 +817,9 @@ class LadybirdActivity : Activity() {
 
     private fun onCloseNotification(id: Long) = notifications.close(id)
 
-    private class Decision(val origin: String, val permission: String, val value: String)
+    class Decision(val origin: String, val permission: String, val value: String)
 
-    private fun sitePermissionDecisions(): List<Decision> = runCatching {
+    fun sitePermissionDecisions(): List<Decision> = runCatching {
         val array = JSONArray(nativeSitePermissionDecisions())
         (0 until array.length()).map { index ->
             val entry = array.getJSONObject(index)
@@ -1441,26 +827,19 @@ class LadybirdActivity : Activity() {
         }
     }.getOrDefault(emptyList())
 
-    private fun showSitePermissions() {
-        var screen: Dialog? = null
-        screen = listScreen("Разрешения сайтов", {
-            sitePermissionDecisions().sortedBy { it.origin }.map { decision ->
-                val name = when (decision.permission) {
-                    "camera" -> "Камера"
-                    "microphone" -> "Микрофон"
-                    "geolocation" -> "Местоположение"
-                    "notifications" -> "Уведомления"
-                    else -> decision.permission
-                }
-                val state = if (decision.value == "block") "запрещено" else "разрешено"
-                Row(decision.origin.substringAfter("://"), "$name: $state. Нажми, чтобы поменять", open = {
-                    screen?.dismiss()
-                    val next = if (decision.value == "block") "allow" else "block"
-                    nativeSetSitePermissionDecision(decision.origin, decision.permission, next)
-                    showSitePermissions()
-                }, remove = { nativeSetSitePermissionDecision(decision.origin, decision.permission, "") })
-            }
-        })
+    fun setSitePermission(origin: String, permission: String, decision: String) =
+        nativeSetSitePermissionDecision(origin, permission, decision)
+
+    /** Движок пишет куки в файл или читает из него. Отдельной операции в протоколе нет: её ловит patch/engine.py. */
+    fun exportCookies(file: File) = nativeSetSitePermissionDecision(file.absolutePath, "export-cookies", "")
+    fun importCookies(file: File) = nativeSetSitePermissionDecision(file.absolutePath, "import-cookies", "")
+
+    fun clearBrowsingData() = nativeClearBrowsingData(0L, true, true, true)
+    fun resumeDownload(id: Long) = nativeResumeDownload(id)
+
+    fun cancelDownload(id: Long) {
+        nativeCancelDownload(id)
+        engineDownloads.remove(id)
     }
 
     // Passkeys и перевод не поддерживаются.
@@ -1581,13 +960,14 @@ class LadybirdActivity : Activity() {
     private external fun nativePauseAllMedia(resumeLater: Boolean)
     private external fun nativeResumeDownload(id: Long)
     private external fun nativeCancelDownload(id: Long)
+    private external fun nativeSetUpgradesToHttps(upgrades: Boolean)
     private external fun nativeGeolocationError(id: Long, type: Int, message: String)
     private external fun nativeCaptureAuthorizationChanged(device: Int, authorization: Int)
 
     companion object {
-        private const val PICK_FILES = 1
+        // Не должен совпадать с PageDialogs.PICK_FILES и кодом разрешений.
         private const val PICK_EXTENSION = 2
-        private const val ASK_ANDROID = 3
+        private const val PRIVATE_TINT = 0x447e57c2
         private const val WINDOW_REQUEST_ACTIVATE_TAB = 1
         private const val DENIED = 2
 
@@ -1601,7 +981,8 @@ class LadybirdActivity : Activity() {
         private var environmentReady = false
 
         // Движок отвечает и после пересоздания активности, поэтому ответы идут в нынешнюю.
-        private var current: LadybirdActivity? = null
+        var current: LadybirdActivity? = null
+            private set
         private var sharedGeolocation: Geolocation? = null
         private var sharedNotifications: SiteNotifications? = null
         private val captureDenied = BooleanArray(2)
