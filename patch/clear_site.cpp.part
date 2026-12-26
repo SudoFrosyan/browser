@@ -4,7 +4,6 @@ static void clear_data_of_site(URL::URL const& url)
     auto host = url.serialized_host().to_byte_string();
     auto subdomain_suffix = ByteString::formatted(".{}", host);
 
-    // Cookies of the host, its subdomains and the domains it belongs to.
     for (auto& cookie : session.cookie_jar->get_all_cookies()) {
         auto domain = cookie.domain.to_byte_string();
         if (domain != host && !domain.ends_with(subdomain_suffix)

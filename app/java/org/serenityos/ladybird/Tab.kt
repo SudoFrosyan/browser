@@ -4,19 +4,13 @@ import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
 
-/**
- * Одна вкладка. Пока страницу не показывали (или движок её выгрузил), WebView нет и помнится только адрес.
- */
 class Tab(
     private val browser: LadybirdActivity,
     var url: String = "",
     var title: String = "",
-    /** Вкладка, открывшая эту: при закрытии возвращаемся к ней. */
     var opener: Tab? = null,
-    /** Без истории и сохранения; куки отдельные и стираются с закрытием последней такой вкладки. */
     val isPrivate: Boolean = opener?.isPrivate == true,
 ) : WebViewClient {
-    /** Типы, которых требует мост к движку. Перевод страниц не используется. */
     class TranslationTarget(val language: String, val needsDownload: Boolean, val downloading: Boolean)
     class TranslationState(val offered: Boolean, val translated: Boolean, val targets: List<TranslationTarget>, val target: String?)
 
@@ -27,7 +21,6 @@ class Tab(
     var canGoBack = false
     var crashed = false
     private var discardedState = -1L
-    /** Адрес, который попросили загрузить: новый WebView сначала показывает about:blank. */
     private var goingTo: String? = null
 
     val label: String get() = title.ifBlank { url.ifBlank { "Новая вкладка" } }
@@ -160,7 +153,9 @@ class Tab(
     }
 
     override fun onDismissPasskeyPrompt() {}
-    override fun onFindInPageResult(currentIndex: Int, totalMatches: Int) {}
+    override fun onFindInPageResult(currentIndex: Int, totalMatches: Int) {
+        browser.findResult(this, currentIndex, totalMatches)
+    }
     override fun onFullscreenWindow(enter: Boolean) = browser.fullscreen(this, enter)
     override fun onFullScreenshot(requestId: Long, path: String?) {}
     override fun onSearchText(text: String) = browser.searchInNewTab(text)
@@ -175,12 +170,10 @@ class Tab(
         val old = view ?: return
         view = null
         browser.detach(old)
-        // Вызвано из колбэка самого WebView, поэтому освобождаем позже.
         main.post { old.dispose() }
         browser.tabCrashed(this)
     }
 
-    /** Движок просит вернуть память вкладки, которую давно не открывали. */
     override fun onDiscardRequested() {
         main.post {
             val impl = view?.impl?.takeIf { it.isInitialized } ?: return@post

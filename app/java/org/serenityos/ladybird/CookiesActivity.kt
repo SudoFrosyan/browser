@@ -10,13 +10,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
-/** Куки по сайтам: посмотреть, изменить, удалить, сохранить в файл и загрузить из файла. */
 class CookiesActivity : ScreenActivity() {
     override val heading = "Куки"
     override val footer = "Экспорт и импорт"
 
     private var cookies = emptyList<JSONObject>()
-    /** Открытый сайт; null — список сайтов. */
     private var site: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -66,7 +64,6 @@ class CookiesActivity : ScreenActivity() {
             .show()
     }
 
-    /** Кука с прошедшим сроком удаляется. */
     private fun delete(list: List<JSONObject>) =
         send(list.map { JSONObject(it.toString()).put("expirationDate", 0) })
 
@@ -77,14 +74,12 @@ class CookiesActivity : ScreenActivity() {
     }
 
     private fun upload(json: String) {
-        // Движок читает файл не сразу, поэтому у каждой отправки свой; читает он по порядку.
         val file = File(cacheDir, "cookies-in-${System.nanoTime()}.json")
         file.writeText(json)
         browser.importCookies(file)
         reload { file.delete() }
     }
 
-    /** Просит движок записать все куки в файл и отдаёт его содержимое, когда оно готово. */
     private fun dump(ready: (String) -> Unit) {
         val file = File(cacheDir, "cookies-out-${System.nanoTime()}.json")
         browser.exportCookies(file)

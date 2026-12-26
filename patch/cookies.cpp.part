@@ -1,4 +1,3 @@
-// Экспорт и импорт куки в формате расширения Cookie-Editor: массив объектов с name, value, domain и прочими.
 static void export_cookies(ByteString const& path)
 {
     JsonArray array;
@@ -19,7 +18,6 @@ static void export_cookies(ByteString const& path)
         array.must_append(move(object));
     }
 
-    // Приложение ждёт появления файла, поэтому он появляется уже целым.
     auto temporary = ByteString::formatted("{}.part", path);
     {
         auto file = Core::File::open(temporary, Core::File::OpenMode::Write);
@@ -72,10 +70,28 @@ static void import_cookies(ByteString const& path)
             cookie.partition_key = Utf16String::from_utf8(*partition_key);
         cookie.creation_time = UnixDateTime::now();
         cookie.last_access_time = UnixDateTime::now();
-        // Без срока это сессионная кука. Срок в прошлом удаляет куку.
         auto expires = object.get_double_with_precision_loss("expirationDate"sv);
         cookie.persistent = expires.has_value();
         cookie.expiry_time = expires.has_value() ? UnixDateTime::from_seconds_since_epoch(static_cast<i64>(*expires)) : UnixDateTime::latest();
         jar.update_cookie(move(cookie));
     });
+}
+
+static void clear_cookies_except(ByteString const& sites)
+{
+    auto kept = sites.split(',');
+    auto& jar = *WebView::Application::default_session().cookie_jar;
+    for (auto& cookie : jar.get_all_cookies()) {
+        auto domain = cookie.domain.to_byte_string();
+        bool related = false;
+        for (auto const& site : kept) {
+            if (domain == site || domain.ends_with(ByteString::formatted(".{}", site))
+                || (domain.contains('.') && site.ends_with(ByteString::formatted(".{}", domain))))
+                related = true;
+        }
+        if (related)
+            continue;
+        cookie.expiry_time = UnixDateTime::earliest();
+        jar.update_cookie(move(cookie));
+    }
 }

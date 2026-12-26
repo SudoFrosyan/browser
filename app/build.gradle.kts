@@ -3,10 +3,8 @@ plugins {
     id("org.jetbrains.kotlin.android") version "2.1.20"
 }
 
-// Движок собирается заранее скриптом build-native.sh, Gradle только упаковывает готовые библиотеки.
 val nativeBuild = providers.gradleProperty("ladybirdNativeBuildDir")
 
-// Номер растёт с каждым запуском сборки, чтобы новый APK ставился поверх старого.
 val buildNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
 val keystore: String? = System.getenv("LADYBIRD_KEYSTORE")
 
@@ -51,13 +49,11 @@ android {
 
     sourceSets {
         getByName("main") {
-            // Вспомогательные процессы движка и библиотеки, собранные build-native.sh.
             jniLibs.srcDir("build/helpers")
             if (nativeBuild.isPresent)
                 jniLibs.srcDir("build/prebuilt-jni")
         }
     }
-    // Процессы движка запускаются из каталога нативных библиотек, поэтому они должны распаковываться.
     packaging {
         jniLibs { useLegacyPackaging = true }
         dex { useLegacyPackaging = true }

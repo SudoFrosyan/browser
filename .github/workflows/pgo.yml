@@ -1,6 +1,5 @@
 name: pgo
 
-# Записывает профиль, по которому build.yml оптимизирует движок. Нужен один раз на версию движка.
 on:
   workflow_dispatch:
 
@@ -12,7 +11,6 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # Те же, что в build.yml.
   ENGINE_REPO: kleops9/ladybird-android
   ENGINE_REF: bd7b695282ad5c4919cf7e619db7386a227508d7
   WEB_BENCHMARKS_REF: a800d045ba6a729af2d8f9693d9b6f5449d2b4af
@@ -55,11 +53,9 @@ jobs:
 
       - name: Записать профиль
         id: record
-        # Меньше лимита всей задачи, чтобы кэш успел сохраниться и следующий запуск продолжил.
         timeout-minutes: 320
         run: |
           mkdir -p pgo-ccache engine/Build/caches
-          # Пути внутри контейнера те же, что снаружи и в build.yml: по ним профиль сопоставляется с кодом.
           sudo docker run --rm --shm-size=2g -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
             -e CCACHE_DIR="$GITHUB_WORKSPACE/pgo-ccache" -e CCACHE_MAXSIZE=2G \
             "$CI_IMAGE" bash "$GITHUB_WORKSPACE/pgo/record.sh" "$GITHUB_WORKSPACE"

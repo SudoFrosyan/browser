@@ -11,12 +11,10 @@ fun Activity.copyText(text: String) {
     getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("", text))
 }
 
-/** Отчёт о неполадке: без root чужие логи не прочитать, поэтому приложение показывает свои. */
 fun Activity.showReport(title: String, finishAfter: Boolean = false) {
     val report = StringBuilder()
     report.appendLine("${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}, Android ${android.os.Build.VERSION.RELEASE}")
 
-    // Отчёты о падениях, которые пишет сам движок: сначала самые свежие.
     val crashes = listOf(filesDir, cacheDir).asSequence()
         .flatMap { it.walkTopDown() }
         .filter { it.isFile && it.path.contains("CrashReports") }
@@ -44,7 +42,6 @@ fun Activity.showReport(title: String, finishAfter: Boolean = false) {
         .show()
 }
 
-/** Конец файла, не читая целиком: подробный лог бывает большим. */
 private fun File.tail(bytes: Int): String = java.io.RandomAccessFile(this, "r").use { input ->
     val start = (input.length() - bytes).coerceAtLeast(0)
     val data = ByteArray((input.length() - start).toInt())

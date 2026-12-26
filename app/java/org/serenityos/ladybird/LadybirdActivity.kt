@@ -1,13 +1,9 @@
-/*
- * Имя класса и пакета задано мостом к движку: C++ ищет именно org.serenityos.ladybird.LadybirdActivity
- * и вызывает его методы по именам и сигнатурам. Блок «вызовы из C++» менять только вместе с C++.
- */
-
 package org.serenityos.ladybird
 
 import android.graphics.Bitmap
 import android.content.pm.PackageManager
 import android.Manifest
+import android.app.KeyguardManager
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.Dialog
@@ -66,13 +62,14 @@ class LadybirdActivity : Activity() {
     private lateinit var progress: ProgressBar
 
     private var tabList: Dialog? = null
+    private var exiting = false
+    lateinit var lock: AppLock
+        private set
+    private lateinit var findBar: FindBar
     private var fullscreenTab: Tab? = null
 
-    /** Загрузки, которые качает сам движок: DownloadManager о них не знает. */
     class EngineDownload(val name: String, val bytes: Long, val total: Long, val paused: Boolean)
     val engineDownloads = LinkedHashMap<Long, EngineDownload>()
-
-    // ---------------------------------------------------------------- жизненный цикл
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -84,6 +81,9 @@ class LadybirdActivity : Activity() {
         val resources = File(filesDir, "Lagom")
         config.unpackResources(resources)
         SystemCertificates.waitForRefresh()
+        lock = AppLock(this) { settings.lock && getSystemService(KeyguardManager::class.java).isDeviceSecure }
+        val newSession = !environmentReady && !settings.restarting
+        settings.restarting = false
         if (!environmentReady) {
             environmentReady = true
             config.setUpEnvironment { name, value -> nativeSetEnvironment(name, value) }
@@ -91,7 +91,6 @@ class LadybirdActivity : Activity() {
 
         if (isolated == null)
             isolated = IsolatedHelperService.Pool(applicationContext) { fd -> nativeAddIsolatedLauncher(fd) }
-        // Фоновые страницы расширений движок запускает ещё до конца initNativeCode(): процессы нужны заранее.
         isolated?.fill(installedExtensionCount())
 
         val downloadDir = File(cacheDir, "downloads").apply { mkdirs() }
@@ -111,6 +110,9 @@ class LadybirdActivity : Activity() {
         window.setDecorFitsSystemWindows(false)
         buildUi()
 
+        if (newSession)
+            clearForExit()
+
         val (saved, index) = store.loadTabs()
         saved.forEach { tabs.add(Tab(this, it.url, it.title)) }
         tabs.getOrNull(index)?.let { show(it) }
@@ -127,9 +129,10 @@ class LadybirdActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        if (started)
+        if (started) {
+            lock.protectWindow(window)
             active?.view?.impl?.takeIf { it.isInitialized }?.setVisible(true)
-        // Пока нас не было, доступ к местоположению могли поменять в настройках Android.
+        }
         if (started)
             sharedGeolocation?.refresh()
     }
@@ -140,13 +143,22 @@ class LadybirdActivity : Activity() {
             saveTabs()
     }
 
+    override fun onStart() {
+        super.onStart()
+        if (started) {
+            lock.onStart()
+            if (lock.isLocked)
+                tabList?.dismiss()
+        }
+    }
+
     override fun onStop() {
         super.onStop()
         if (!started)
             return
+        lock.onStop()
         nativePauseAllMedia(false)
         active?.view?.impl?.takeIf { it.isInitialized }?.setVisible(false)
-        // Лог процессов движка растёт всё время их работы.
         val log = File(cacheDir, "ladybird.log")
         if (log.length() > 8L * 1024 * 1024)
             runCatching { java.io.RandomAccessFile(log, "rw").use { it.setLength(0) } }
@@ -157,6 +169,7 @@ class LadybirdActivity : Activity() {
         if (current === this)
             current = null
         if (started) {
+            lock.onDestroy()
             tabList?.dismiss()
             tabs.forEach { it.close() }
             tabs.clear()
@@ -170,7 +183,6 @@ class LadybirdActivity : Activity() {
         if (!started)
             return
         setDarkMode(isNight)
-        // Цвета могли смениться: строим панель заново и возвращаем на место страницу.
         active?.view?.let { detach(it) }
         buildUi()
         active?.let { show(it) }
@@ -185,14 +197,13 @@ class LadybirdActivity : Activity() {
         val tab = active
         when {
             fullscreenTab != null -> leaveFullscreen(byUser = true)
+            findBar.isOpen -> findBar.close()
             address.hasFocus() -> stopEditing()
             tab?.view != null && tab.canGoBack -> tab.view?.impl?.traverseHistory(-1)
             tab?.opener != null && tab.opener in tabs -> close(tab)
             else -> moveTaskToBack(true)
         }
     }
-
-    // ---------------------------------------------------------------- интерфейс
 
     private fun buildUi() {
         val palette = Palette(isNight)
@@ -245,10 +256,16 @@ class LadybirdActivity : Activity() {
         counterParams.setMargins(dp(12), 0, dp(4), 0)
         bar.addView(counter, counterParams)
         bar.addView(menuButton)
+        findBar = FindBar(this) { active?.view?.impl?.takeIf { it.isInitialized } }
+        findBar.onClose = {
+            bar.visibility = View.VISIBLE
+            content.requestFocus()
+        }
 
         root.addView(content, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         root.addView(progress, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(2)))
         root.addView(bar)
+        root.addView(findBar.view)
 
         root.setOnApplyWindowInsetsListener { view, insets ->
             val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
@@ -291,7 +308,6 @@ class LadybirdActivity : Activity() {
         counter.text = tabs.size.toString()
         if (!address.hasFocus())
             address.setText(Store.siteOf(tab.url) ?: tab.url)
-        // В приватной вкладке панель подкрашена, а клавиатуру просим не запоминать набранное.
         bar.setBackgroundColor(if (tab.isPrivate) PRIVATE_TINT else 0)
         address.hint = if (tab.isPrivate) "Приватная вкладка" else "Поиск или адрес"
         address.imeOptions = EditorInfo.IME_ACTION_GO or EditorInfo.IME_FLAG_NO_EXTRACT_UI or
@@ -299,8 +315,6 @@ class LadybirdActivity : Activity() {
         progress.progress = tab.progress
         progress.visibility = if (tab.isLoading) View.VISIBLE else View.INVISIBLE
     }
-
-    // ---------------------------------------------------------------- вкладки
 
     fun tabChanged(tab: Tab) {
         if (tab !== active)
@@ -336,12 +350,12 @@ class LadybirdActivity : Activity() {
     fun show(tab: Tab) {
         val previous = active
         if (previous !== tab) {
+            findBar.close()
             leaveFullscreen(byUser = true)
             previous?.view?.impl?.takeIf { it.isInitialized }?.setVisible(false)
         }
         active = tab
         content.removeAllViews()
-        // Восстановленная или выгруженная вкладка загружается, когда её открывают.
         if (tab.view == null && tab.url.isNotEmpty() && !tab.crashed)
             tab.load(tab.url)
         if (tab.view != null)
@@ -393,7 +407,6 @@ class LadybirdActivity : Activity() {
         val wasActive = tab === active
         tab.close()
         tabs.removeAt(index)
-        // Закрылась последняя приватная вкладка: куки и данные, набранные в них, больше не нужны.
         if (tab.isPrivate && tabs.none { it.isPrivate })
             WebViewImplementation.clearPrivateBrowsingData()
         if (wasActive) {
@@ -432,7 +445,6 @@ class LadybirdActivity : Activity() {
                     Store.siteOf(tab.url).orEmpty(),
                     open = { screen?.dismiss(); show(tab) },
                     remove = {
-                        // Последняя вкладка закрылась: вместо неё сразу новая, список больше не нужен.
                         val last = tabs.size == 1
                         close(tab)
                         if (last)
@@ -445,7 +457,8 @@ class LadybirdActivity : Activity() {
     }
 
     private fun saveTabs() {
-        // Приватные вкладки на диск не попадают.
+        if (exiting)
+            return
         val kept = tabs.filter { !it.isPrivate }
         store.saveTabs(kept.map { SavedTab(it.url, it.title) }, kept.indexOf(active))
     }
@@ -456,17 +469,15 @@ class LadybirdActivity : Activity() {
             Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)
             else -> null
         } ?: return
-        // Только веб-адреса и поиск: file: показал бы другому приложению файлы самого браузера.
         val url = Search.resolve(text.take(2000)) ?: return
         if (Store.isWeb(url))
             openInNewTab(url)
         intent?.setAction(Intent.ACTION_MAIN)
     }
 
-    // ---------------------------------------------------------------- меню, история, удаление
-
     private fun showMenu() {
-        val items = listOf<Pair<String, () -> Unit>>(
+        val items = listOfNotNull<Pair<String, () -> Unit>>(
+            "Найти на странице" to ::findOnPage,
             "Приватная вкладка" to { newTab(true) },
             "История" to { open(HistoryActivity::class.java) },
             "Загрузки" to { open(DownloadsActivity::class.java) },
@@ -480,6 +491,7 @@ class LadybirdActivity : Activity() {
             "Консоль" to ::openConsole,
             "Настройки" to { open(SettingsActivity::class.java) },
             "Лог движка" to { showReport("Лог движка") },
+            if (settings.clearOnExit == ClearOnExit.OFF) null else "Выйти и очистить" to ::exitAndClear,
         )
         val popup = PopupMenu(this, menuButton)
         items.forEachIndexed { index, item -> popup.menu.add(0, index, index, item.first) }
@@ -490,14 +502,51 @@ class LadybirdActivity : Activity() {
         popup.show()
     }
 
+    private fun findOnPage() {
+        if (active?.view == null)
+            return
+        stopEditing()
+        bar.visibility = View.GONE
+        findBar.open()
+    }
+
+    fun findResult(tab: Tab, current: Int, total: Int) {
+        if (tab === active && findBar.isOpen)
+            findBar.result(current, total)
+    }
+
+    private fun clearForExit() {
+        when (settings.clearOnExit) {
+            ClearOnExit.OFF -> return
+            ClearOnExit.ALL -> {
+                clearBrowsingData()
+                sitePermissionDecisions().forEach { setSitePermission(it.origin, it.permission, "") }
+                store.forget { true }
+                store.saveTabs(emptyList(), -1)
+            }
+            ClearOnExit.EXCEPT -> siteData.deleteAllExcept(settings.keptSites())
+        }
+    }
+
+    private fun exitAndClear() {
+        saveTabs()
+        exiting = true
+        tabs.toList().forEach { it.close() }
+        tabs.clear()
+        active = null
+        content.removeAllViews()
+        clearForExit()
+        content.postDelayed({
+            finishAndRemoveTask()
+            Runtime.getRuntime().exit(0)
+        }, 1500)
+    }
+
     private fun open(screen: Class<out ScreenActivity>) = startActivity(Intent(this, screen))
 
-    /** Открывает адрес в текущей вкладке. */
     fun openHere(url: String) {
         active?.let { it.load(url); show(it) }
     }
-
-    // ---------------------------------------------------------------- страница
 
     private fun toggleDesktop() {
         settings.desktop = !settings.desktop
@@ -506,7 +555,6 @@ class LadybirdActivity : Activity() {
         active?.view?.impl?.reload()
     }
 
-    /** Масштаб страницы: щипок не уменьшает меньше исходного, а этот перестраивает страницу. */
     private fun showZoom() {
         val view = active?.view ?: return
         val dialog = AlertDialog.Builder(this)
@@ -515,29 +563,24 @@ class LadybirdActivity : Activity() {
             .setNegativeButton("Мельче", null)
             .setNeutralButton("Сброс", null)
             .show()
-        // Свои обработчики, чтобы окно не закрывалось после каждого нажатия.
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { view.impl.zoom(1) }
         dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener { view.impl.zoom(-1) }
         dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener { view.impl.zoom(0) }
     }
 
-    /** Eruda: консоль, элементы, сеть и хранилище прямо на странице. Пропадает после перезагрузки. */
     private fun openConsole() {
         val view = active?.view ?: return
         val source = assets.open("eruda.js").bufferedReader().use { it.readText() }
-        // define и module спрятаны, чтобы библиотека не ушла в загрузчик модулей самой страницы.
         val script = "(function(){var define,module,exports;if(!window.eruda){$source\n;eruda.init()}eruda.show()})();void 0"
         view.loadURL("javascript:" + Uri.encode(script))
     }
 
-    /** Переменные окружения движок читает один раз, поэтому нужен новый процесс. */
     fun restart() {
         saveTabs()
+        settings.restarting = true
         startActivity(Intent(this, LadybirdActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
         Runtime.getRuntime().exit(0)
     }
-
-    // ---------------------------------------------------------------- расширения (формат Firefox)
 
     private fun showExtensions() {
         var screen: Dialog? = null
@@ -559,7 +602,6 @@ class LadybirdActivity : Activity() {
             nativeExtensionActionClicked(view.viewId, button.id)
     }
 
-    /** Сколько расширений установлено, пока движок ещё не запущен: он хранит по файлу на каждое. */
     private fun installedExtensionCount() =
         File(filesDir, "data/Ladybird/Extensions/Installed").list { _, name -> name.endsWith(".xpi") }?.size ?: 0
 
@@ -582,9 +624,7 @@ class LadybirdActivity : Activity() {
         }.start()
     }
 
-    /** Расширениям нужно знать, какие вкладки есть и какая открыта. */
     private fun reportTabs() {
-        // Расширения приватных вкладок не видят.
         val visible = tabs.filter { !it.isPrivate }
         val viewIds = visible.map { it.view?.impl?.takeIf { impl -> impl.isInitialized }?.viewId ?: -1L }.toLongArray()
         val current = visible.indexOf(active)
@@ -608,8 +648,6 @@ class LadybirdActivity : Activity() {
         this.permissions.onResult(requestCode, grantResults)
     }
 
-    // ---------------------------------------------------------------- полный экран
-
     fun fullscreen(tab: Tab, enter: Boolean) {
         if (!enter) {
             if (tab === fullscreenTab)
@@ -622,12 +660,12 @@ class LadybirdActivity : Activity() {
         }
         fullscreenTab = tab
         stopEditing()
+        findBar.close()
         bar.visibility = View.GONE
         progress.visibility = View.GONE
         window.insetsController?.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         window.insetsController?.hide(WindowInsets.Type.systemBars())
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        // Без панели страница может нарисовать свою с любым адресом, поэтому называем настоящий.
         Toast.makeText(this, "На весь экран: ${Store.siteOf(tab.url).orEmpty()}", Toast.LENGTH_LONG).show()
         content.post { tab.view?.impl?.takeIf { tab === fullscreenTab }?.setIsFullscreen(true) }
     }
@@ -644,9 +682,6 @@ class LadybirdActivity : Activity() {
         window.insetsController?.show(WindowInsets.Type.systemBars())
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
-
-    // ---------------------------------------------------------------- вызовы из C++
-    // Имена и сигнатуры проверяются движком при запуске: все методы должны существовать.
 
     private fun scheduleEventLoop() {
         mainExecutor.execute { execMainEventLoop() }
@@ -674,7 +709,6 @@ class LadybirdActivity : Activity() {
         return clip.getItemAt(0).coerceToText(this)?.toString() ?: ""
     }
 
-    /** status: 0 идёт, 1 пауза, 2 готово, 3 отменено, 4 ошибка. */
     private fun onDownloadChanged(id: Long, url: String, destination: String, status: Int, downloaded: Long, total: Long,
         isPrivate: Boolean, error: String?) {
         val file = File(destination)
@@ -704,7 +738,6 @@ class LadybirdActivity : Activity() {
         }
     }
 
-    /** Страница могла начать загрузку сама, поэтому APK попадает в «Загрузки» только с согласия. */
     private fun askToKeepApk(file: File) {
         var accepted = false
         AlertDialog.Builder(this)
@@ -724,8 +757,6 @@ class LadybirdActivity : Activity() {
         val locales = resources.configuration.locales
         return Array(locales.size()) { locales[it].toLanguageTag() }
     }
-
-    // Ссылки tel:, mailto:, tg: и подобные, которые открывают другие приложения.
 
     private fun onResolveExternalUrl(requestId: Long, url: String) {
         nativeExternalUrlHandlerResolved(requestId, links.resolve(url), "другое приложение")
@@ -748,8 +779,6 @@ class LadybirdActivity : Activity() {
             .setOnDismissListener { nativeAnswerView(viewId, answerId, accepted) }
             .show()
     }
-
-    // ---------------------------------------------------------------- разрешения сайтов
 
     private val geolocation: Geolocation
         get() = sharedGeolocation ?: Geolocation(applicationContext, object : Geolocation.Callbacks {
@@ -776,7 +805,6 @@ class LadybirdActivity : Activity() {
 
     private fun locationAuthorization(): Int = geolocation.authorization
 
-    /** Один из Geolocation.REQUEST_*. */
     private fun onGeolocationRequest(kind: Int, id: Long) {
         when (kind) {
             Geolocation.REQUEST_START -> geolocation.start()
@@ -787,7 +815,6 @@ class LadybirdActivity : Activity() {
         }
     }
 
-    /** Устройство 0 — микрофон, 1 — камера. Ответ: 0 ещё не спрашивали, 1 можно, 2 нельзя. */
     private fun captureAuthorization(device: Int): Int = when {
         checkSelfPermission(capturePermission(device)) == PackageManager.PERMISSION_GRANTED -> 1
         captureDenied[device] -> DENIED
@@ -830,11 +857,14 @@ class LadybirdActivity : Activity() {
     fun setSitePermission(origin: String, permission: String, decision: String) =
         nativeSetSitePermissionDecision(origin, permission, decision)
 
-    /** Движок пишет куки в файл или читает из него. Отдельной операции в протоколе нет: её ловит patch/engine.py. */
     fun exportCookies(file: File) = nativeSetSitePermissionDecision(file.absolutePath, "export-cookies", "")
+    fun clearCookiesExcept(sites: List<String>) =
+        nativeSetSitePermissionDecision(sites.joinToString(","), "clear-cookies-except", "")
+
     fun importCookies(file: File) = nativeSetSitePermissionDecision(file.absolutePath, "import-cookies", "")
 
     fun clearBrowsingData() = nativeClearBrowsingData(0L, true, true, true)
+    fun clearCache() = nativeClearBrowsingData(0L, true, true, false)
     fun resumeDownload(id: Long) = nativeResumeDownload(id)
 
     fun cancelDownload(id: Long) {
@@ -842,7 +872,6 @@ class LadybirdActivity : Activity() {
         engineDownloads.remove(id)
     }
 
-    // Passkeys и перевод не поддерживаются.
     private fun onPasskeyVerifyUser(verificationId: Long, action: String) {
         nativePasskeyUserVerified(verificationId, false)
     }
@@ -867,7 +896,6 @@ class LadybirdActivity : Activity() {
     }
 
     private fun onExtensionPopupOpen(viewId: Long, ownerViewId: Long, name: String, width: Int, height: Int) {
-        // Окно открывается над вкладкой, для которой его просили. Если открыта уже другая, оно не нужно.
         if (active?.view?.impl?.takeIf { it.isInitialized }?.viewId != ownerViewId) {
             nativeExtensionPopupDismissed(viewId)
             return
@@ -923,7 +951,6 @@ class LadybirdActivity : Activity() {
         runCatching { startActivityForResult(intent, PICK_EXTENSION) }
     }
 
-    /** Расширения просят что-то сделать с вкладками. Умеем только переключить вкладку. */
     private fun onWindowRequest(requestId: Long, kind: Int, viewId: Long) {
         val tab = tabs.firstOrNull { it.view?.impl?.takeIf { impl -> impl.isInitialized }?.viewId == viewId }
         if (kind == WINDOW_REQUEST_ACTIVATE_TAB && tab != null) {
@@ -940,8 +967,6 @@ class LadybirdActivity : Activity() {
     private fun onTranslatorCloseSession(sessionId: Long) {}
     private fun onTranslatorTranslate(requestId: Long, sessionId: Long, texts: Array<String>, tokens: IntArray, keepAsIs: BooleanArray) {}
     private fun onTranslatorOpenSettings() {}
-
-    // ---------------------------------------------------------------- функции C++
 
     private external fun initNativeCode(
         nativeLibraryDir: String, resourceDir: String, dataDir: String, cacheDir: String, downloadsDir: String,
@@ -965,7 +990,6 @@ class LadybirdActivity : Activity() {
     private external fun nativeCaptureAuthorizationChanged(device: Int, authorization: Int)
 
     companion object {
-        // Не должен совпадать с PageDialogs.PICK_FILES и кодом разрешений.
         private const val PICK_EXTENSION = 2
         private const val PRIVATE_TINT = 0x447e57c2
         private const val WINDOW_REQUEST_ACTIVATE_TAB = 1
@@ -975,19 +999,16 @@ class LadybirdActivity : Activity() {
             System.loadLibrary("ladybird")
         }
 
-        // Движок живёт дольше активности, и это вместе с ним.
         private val timer = TimerExecutorService()
         private var isolated: IsolatedHelperService.Pool? = null
         private var environmentReady = false
 
-        // Движок отвечает и после пересоздания активности, поэтому ответы идут в нынешнюю.
         var current: LadybirdActivity? = null
             private set
         private var sharedGeolocation: Geolocation? = null
         private var sharedNotifications: SiteNotifications? = null
         private val captureDenied = BooleanArray(2)
 
-        // Без @JvmStatic: C++ ждёт имя с Companion.
         private external fun nativeSetEnvironment(name: String, value: String?)
 
         @JvmStatic private external fun nativeAddIsolatedLauncher(fd: Int)

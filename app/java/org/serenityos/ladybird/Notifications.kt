@@ -9,14 +9,12 @@ import android.content.Intent
 import android.graphics.Bitmap
 import java.util.UUID
 
-/** Уведомления сайтов. Приходят, пока приложение живо; о показе и нажатии сообщают странице. */
 class SiteNotifications(context: Context, private val onEvent: (id: Long, event: Int) -> Unit) {
     private val context = context.applicationContext
     private val manager = context.getSystemService(NotificationManager::class.java)
     private val androidIds = mutableMapOf<Long, Int>()
     private var nextAndroidId = 1
 
-    /** Отличает нажатия на свои уведомления от чужих интентов: активность открыта другим приложениям. */
     private val token = UUID.randomUUID().toString()
 
     fun show(id: Long, replaces: Long, title: String, body: String, attribution: String, silent: Boolean, renotify: Boolean, icon: Bitmap?) {
@@ -54,7 +52,6 @@ class SiteNotifications(context: Context, private val onEvent: (id: Long, event:
         androidIds.remove(id)?.let { manager.cancel(it) }
     }
 
-    /** true, если интент — нажатие на уведомление. */
     fun handleClick(intent: Intent): Boolean {
         if (intent.action != ACTION_CLICK)
             return false
@@ -67,7 +64,6 @@ class SiteNotifications(context: Context, private val onEvent: (id: Long, event:
     }
 
     private companion object {
-        // Как в LadybirdActivity.cpp.
         const val SHOWN = 0
         const val FAILED = 1
         const val CLICKED = 2

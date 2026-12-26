@@ -7,14 +7,12 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 
-/** Вопросы «разрешить сайту камеру?» и следующие за ними разрешения самого Android. */
 class PermissionPrompts(private val browser: LadybirdActivity) {
     private val permissionPrompts = HashMap<Tab, AlertDialog>()
     private var androidRequest: ((Boolean) -> Unit)? = null
     private val waitingAndroidRequests = ArrayDeque<Pair<Array<String>, (Boolean) -> Unit>>()
 
     fun ask(tab: Tab, answerId: Long, permission: Int, origin: String, systemDenied: Boolean) {
-        // Фоновая вкладка не должна выдавать свой вопрос за вопрос той, что на экране.
         if (!browser.isActive(tab)) {
             tab.view?.impl?.answerPermissionRequest(answerId, WebViewImplementation.PROMPT_DISMISSED)
             return
@@ -46,7 +44,6 @@ class PermissionPrompts(private val browser: LadybirdActivity) {
             if (!allowed) {
                 tab.view?.impl?.answerPermissionRequest(answerId, outcome)
             } else {
-                // Местоположение и микрофон у Android спрашиваются, когда сайт ими впервые воспользуется.
                 val needed = when {
                     permission == WebViewImplementation.PERMISSION_CAMERA -> arrayOf(Manifest.permission.CAMERA)
                     permission == WebViewImplementation.PERMISSION_NOTIFICATIONS && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ->
@@ -60,7 +57,6 @@ class PermissionPrompts(private val browser: LadybirdActivity) {
         }
         permissionPrompts[tab] = dialog
         dialog.show()
-        // Чтобы страница не подставила вопрос под палец в момент нажатия.
         val buttons = listOfNotNull(dialog.getButton(AlertDialog.BUTTON_POSITIVE), dialog.getButton(AlertDialog.BUTTON_NEUTRAL))
         buttons.forEach { it.isEnabled = false }
         browser.window.decorView.postDelayed({ buttons.forEach { it.isEnabled = true } }, 600)

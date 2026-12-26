@@ -12,7 +12,6 @@ import android.webkit.MimeTypeMap
 import android.widget.EditText
 import android.widget.Toast
 
-/** То, что просит страница: диалоги, списки, выбор файлов и меню по долгому нажатию. */
 class PageDialogs(private val browser: LadybirdActivity) {
     private var filePickerTab: Tab? = null
 
@@ -60,9 +59,6 @@ class PageDialogs(private val browser: LadybirdActivity) {
             .setNegativeButton("Отмена", null)
             .show()
     }
-
-    // Движок ждёт ответа на каждый диалог. Диалоги фоновых вкладок закрываются сразу, чтобы одна
-    // страница не могла выдать свой диалог за диалог другой.
 
     fun pageAlert(tab: Tab, message: String) {
         if (!browser.isActive(tab)) {

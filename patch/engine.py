@@ -1,7 +1,3 @@
-# Правки самого движка и его C++. Запускается из apply.py. По этому файлу сборка на GitHub решает, нужен ли новый
-# движок или годится готовый из кэша, поэтому ничего про Kotlin здесь быть не должно.
-# --- Удаление данных одного сайта (в движке такой операции нет) ---
-# Идёт через уже существующее сообщение о разрешениях сайта, чтобы не менять протокол и JNI.
 operations = ENGINE / "Services/Hub/OperationsAndroid.cpp"
 replace(operations, "#include <LibURL/Parser.h>\n", """#include <LibURL/Parser.h>
 #include <LibCore/File.h>
@@ -19,13 +15,17 @@ replace(operations, "void hub_set_site_permission_decision(Arguments::SetSitePer
         "\nvoid hub_set_site_permission_decision(Arguments::SetSitePermissionDecision& arguments)\n")
 replace(operations, """    auto url = URL::Parser::basic_parse(origin);
     auto name = Web::Permissions::permission_name_from_string(permission);""",
-        """    // Куки: вместо адреса здесь путь к файлу.
+        """\
     if (permission == "export-cookies"sv) {
         export_cookies(origin);
         return;
     }
     if (permission == "import-cookies"sv) {
         import_cookies(origin);
+        return;
+    }
+    if (permission == "clear-cookies-except"sv) {
+        clear_cookies_except(origin);
         return;
     }
     auto url = URL::Parser::basic_parse(origin);
@@ -35,7 +35,6 @@ replace(operations, """    auto url = URL::Parser::basic_parse(origin);
     }
     auto name = Web::Permissions::permission_name_from_string(permission);""")
 
-# --- Отмена загрузки, которую качает движок ---
 jni = MAIN / "cpp/LadybirdActivity.cpp"
 replace(jni, """extern "C" JNIEXPORT void JNICALL
 Java_org_serenityos_ladybird_LadybirdActivity_nativeResumeDownload(""",
@@ -50,7 +49,6 @@ Java_org_serenityos_ladybird_LadybirdActivity_nativeCancelDownload(JNIEnv*, jobj
 extern "C" JNIEXPORT void JNICALL
 Java_org_serenityos_ladybird_LadybirdActivity_nativeResumeDownload(""")
 
-# --- Android 11 и 12 убивают процесс за close_range() (seccomp, SIGSYS) ---
 process = ENGINE / "Libraries/LibCore/Process.cpp"
 replace(process, """static Optional<int> close_undeclared_descriptors(ReadonlySpan<int> declared_descriptors)
 {
@@ -84,8 +82,6 @@ replace(launcher, """    if (syscall(__NR_close_range, 0u, ~0u, CLOSE_RANGE_CLOE
         fcntl(fd, F_SETFD, FD_CLOEXEC);
 """)
 
-# Подстраховка для остальных вызовов, которых старый Android не знает: вместо убийства процесса вернуть ENOSYS
-# и записать номер вызова в ladybird.log. Песочница движка потом ставит свой обработчик поверх.
 format_cpp = ENGINE / "AK/Format.cpp"
 format_cpp.write_text(format_cpp.read_text() + r"""
 #if defined(AK_OS_ANDROID) && defined(__aarch64__)
@@ -113,7 +109,6 @@ __attribute__((constructor)) static void install_refused_system_call_handler()
 #endif
 """)
 
-# --- Если Hub не запустился, причину пишем в ladybird.log: приложение покажет его на экране ---
 hub = MAIN / "cpp/HubConnection.cpp"
 replace(hub, "#include <sys/socket.h>\n", """#include <fcntl.h>
 #include <sys/socket.h>
@@ -158,7 +153,6 @@ replace(hub, """    if (state.is_error())
     }
 """)
 
-# --- Отладочные сообщения движка — ещё и в ladybird.log: не на всех телефонах есть logcat ---
 replace(format_cpp, "    __android_log_write(ANDROID_LOG_DEBUG, s_log_tag_name, string.characters_without_null_termination());\n",
         "    __android_log_write(ANDROID_LOG_DEBUG, s_log_tag_name, string.characters_without_null_termination());\n"
         "    [[maybe_unused]] auto rc = ::write(STDERR_FILENO, string.characters_without_null_termination(), string.length() - 1);\n")
@@ -166,20 +160,16 @@ replace(format_cpp, "    __android_log_write(ANDROID_LOG_DEBUG, s_log_tag_name, 
 replace(format_cpp, "#    include <android/log.h>\n#    include <stdlib.h>\n",
         "#    include <android/log.h>\n#    include <stdlib.h>\n#    include <unistd.h>\n")
 
-# Сервер Firefox DevTools включается из настроек приложения.
 replace(hub, """        arguments.append("--force-cpu-painting"sv);
 """, """        arguments.append("--force-cpu-painting"sv);
     if (getenv("LADYBIRD_DEVTOOLS"))
         arguments.append("--devtools"sv);
 """)
 
-# Куки пишутся на диск раз в 30 секунд: если Android убьёт приложение раньше, вход на сайт пропадёт.
 cookie_jar = ENGINE / "Libraries/LibWebView/CookieJar.cpp"
 replace(cookie_jar, "DATABASE_SYNCHRONIZATION_TIMER = AK::Duration::from_seconds(30);",
         "DATABASE_SYNCHRONIZATION_TIMER = AK::Duration::from_seconds(5);")
 
-# Ядра до Linux 6.7 (на Android 11 это 4.14) не дают отобразить запечатанную от записи память как MAP_SHARED,
-# даже только на чтение: каталог шрифтов не читался, и страница падала. Для чтения годится MAP_PRIVATE.
 anonymous_buffer = ENGINE / "Libraries/LibCore/Rust/src/anonymous_buffer.rs"
 replace(anonymous_buffer, """        let address = unsafe {
             libc::mmap(
@@ -206,7 +196,6 @@ replace(anonymous_buffer, """        let address = unsafe {
             && matches!(access, Access::ReadOnly)
             && io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
         {
-            // SAFETY: This maps the same open file, privately and for reading only.
             address = unsafe {
                 libc::mmap(
                     std::ptr::null_mut(),
@@ -221,10 +210,6 @@ replace(anonymous_buffer, """        let address = unsafe {
         if address == libc::MAP_FAILED {
 """)
 
-# Отрисовка через GPU на Android 11 обрывала процесс с "Binder driver could not be opened": после песочницы
-# Binder уже не открыть. Судя по всему, драйвер открывает его только на первом настоящем графическом буфере, поэтому
-# такой буфер создаём и рисуем в него ещё до песочницы. При отрисовке на процессоре буферы не нужны вовсе.
-# Сам /dev/binder открываем всегда: он нужен системным библиотекам дисплея.
 compositor_sandbox = ENGINE / "Services/Compositor/SandboxLinux.cpp"
 replace(compositor_sandbox, """#include <Compositor/SandboxPolicy.h>
 """, """#include <Compositor/SandboxPolicy.h>
@@ -234,7 +219,6 @@ replace(compositor_sandbox, """#include <Compositor/SandboxPolicy.h>
 """)
 replace(compositor_sandbox, """namespace Compositor {
 """, """namespace Compositor {
-
 #if defined(AK_OS_ANDROID)
 void warm_up_gpu_before_sandbox(RefPtr<Gfx::SkiaBackendContext> const&);
 #endif
@@ -282,8 +266,6 @@ void warm_up_gpu_before_sandbox(RefPtr<Gfx::SkiaBackendContext> const& skia_back
 bool shared_image_buffer_is_in_use([[maybe_unused]] Gfx::SharedImageBuffer const& buffer)
 """)
 
-# Запасной путь по выбору в настройках: процесс отрисовки без песочницы. Обе половины песочницы (в самом процессе и в
-# том, кто его запускает) выключаются вместе.
 helpers = ENGINE / "Libraries/LibWebView/HelperProcess.cpp"
 replace(helpers, """    RefPtr<Core::ProcessLaunchSandbox> launch_sandbox;
     if (browser_options.disable_sandbox == DisableSandbox::Yes)
@@ -304,8 +286,6 @@ replace(web_process, """    if (Application::browser_options().disable_sandbox =
         return false;
     return type == ProcessType::WebContent""")
 
-# AV1 на телефонах без аппаратного декодера считает процессор. Если его выключить, сайты вроде YouTube
-# отдают VP9 или H.264, которые декодирует сам телефон.
 video_decoder = ENGINE / "Libraries/LibMediaCodecs/Rust/src/ffmpeg/ffmpeg_video_decoder.rs"
 replace(video_decoder, """        if !library.has_decoder(codec.codec_id()) {
             return None;
@@ -319,22 +299,17 @@ replace(video_decoder, """        if !library.has_decoder(codec.codec_id()) {
         }
 """)
 
-# --- Скорость: -O3 и оптимизация при компоновке (LTO) вместо -O2 ---
 build_native = ANDROID / "build-native.sh"
 replace(build_native, """        -DCMAKE_BUILD_TYPE=RelWithDebInfo "-DCMAKE_MAP_IMPORTED_CONFIG_RELWITHDEBINFO=RelWithDebInfo;Release;None;NOCONFIG;" \\
 """, """        -DCMAKE_BUILD_TYPE=Release -DLADYBIRD_ENABLE_LTO=ON \\
 """)
-# PGO только для C++: у rustc другая версия LLVM, чем у clang из NDK, и общий профиль движок не принимает.
 replace(build_native, """        -DCMAKE_CXX_FLAGS=-std=c++23
 """, """        "-DCMAKE_CXX_FLAGS=-std=c++23${LADYBIRD_ANDROID_PGO:+ -fprofile-use=$LADYBIRD_ANDROID_PGO -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-backend-plugin}"
 """)
 
-# ---------------------------------------------------------------- приватность
-# Всё включается переменными окружения из настроек приложения; без них движок ведёт себя как обычно.
 libweb = ENGINE / "Libraries/LibWeb"
 rust_web = libweb / "Bindings/Rust/src"
 
-# Шум в toDataURL / toBlob: значением переменной служит случайное зерно этого запуска.
 serialize_bitmap = libweb / "HTML/Canvas/SerializeBitmap.cpp"
 replace(serialize_bitmap, "static ErrorOr<ByteBuffer> encode_bitmap(", """static ErrorOr<NonnullRefPtr<Gfx::Bitmap>> with_canvas_noise(Gfx::Bitmap const& source, u64 seed)
 {
@@ -350,7 +325,6 @@ replace(serialize_bitmap, "static ErrorOr<ByteBuffer> encode_bitmap(", """static
                 continue;
             auto* pixel = row + x * 4;
             auto& channel = pixel[(hash >> 8) % 3];
-            // Цвет не должен стать больше прозрачности: пиксели могут быть с предумноженной альфой.
             if (pixel[3] != 0 && (channel ^ 1) <= pixel[3])
                 channel ^= 1;
         }
@@ -373,11 +347,8 @@ replace(serialize_bitmap, "    auto bitmap = frame.bitmap_sharing_pixels();\n",
         bitmap = TRY(with_canvas_noise(*bitmap, noise_seed));
 """)
 
-# Зерно для документа: зерно запуска вместе с временем его загрузки, поэтому после перезагрузки страницы шум другой,
-# а внутри одной страницы одинаковый.
 offscreen = rust_web / "html/offscreen_canvas.rs"
 offscreen.write_text(offscreen.read_text() + """
-/// The seed of the noise for a document, or 0 if the noise of this variable is off.
 pub(crate) fn noise_seed(variable: &str, time_origin: f64) -> u64 {
     std::env::var(variable)
         .ok()
@@ -431,7 +402,6 @@ canvas_element = rust_web / "html/html_canvas_element.rs"
 replace(canvas_element, "PlaceholderLink, serialize_bitmap};", "PlaceholderLink, noise_seed, serialize_bitmap};")
 canvas_element.write_text(canvas_element.read_text() + """
 fn canvas_noise_seed(canvas: &DomNode) -> u64 {
-    // SAFETY: The node is live, and LibWeb returns the live relevant settings object of its node document.
     let settings_object = unsafe {
         CppEnvironmentSettingsObject::from_raw(web_bindings_relevant_settings_object_of_node_document(canvas.as_ptr()))
     };
@@ -456,7 +426,6 @@ replace(canvas_element, "serialize_bitmap(&result, &serialization.r#type, serial
         "                serialization.quality,\n                serialization.noise_seed,\n"
         "                <[u8]>::to_vec,\n            )")
 
-# То же для getImageData. Зерно смешивается с координатами, поэтому повторное чтение даёт те же пиксели.
 image_data_rs = rust_web / "html/canvas_image_data.rs"
 replace(image_data_rs, """                core::ptr::copy_nonoverlapping(source, destination, row_size);
             }
@@ -480,7 +449,6 @@ replace(image_data_rs, """                core::ptr::copy_nonoverlapping(source,
                     }
                     let offset =
                         (destination_y + row) * destination_pitch + (destination_x + column) * BYTES_PER_PIXEL;
-                    // SAFETY: This is a pixel of a row that was copied above.
                     unsafe {
                         let pixel = image_data_pixels.as_ptr().add(offset);
                         if *pixel.add(3) != 0 {
@@ -492,7 +460,6 @@ replace(image_data_rs, """                core::ptr::copy_nonoverlapping(source,
         }
 """)
 
-# WebGL: шум в readPixels и подмена названия видеочипа.
 buffer_source = rust_web / "web_gl/buffer_source.rs"
 buffer_source.write_text(buffer_source.read_text() + """
 pub(crate) fn with_readback_noise(
@@ -557,7 +524,6 @@ replace(parameters, """fn unmasked_renderer(context: &ContextState, cx: &Branded
     }
 """)
 
-# Звук: отпечаток снимают через OfflineAudioContext, туда и добавляется неслышимый шум.
 offline_audio = rust_web / "web_audio/offline_audio_context.rs"
 replace(offline_audio, """                overwrite_float32_array(&channel_data, &rendered_channels[channel_index as usize]);
 """, """                let samples = &rendered_channels[channel_index as usize];
@@ -581,7 +547,6 @@ replace(offline_audio, """                overwrite_float32_array(&channel_data,
                 }
 """)
 
-# Свой отпечаток: число ядер, размер экрана, User-Agent, часовой пояс.
 navigator_cpp = libweb / "HTML/Navigator.cpp"
 replace(navigator_cpp, "#include <LibWebCommon/Loader/UserAgent.h>\n",
         "#include <LibWebCommon/Loader/UserAgent.h>\n#include <stdlib.h>\n")
@@ -623,7 +588,6 @@ replace(hub, """        arguments.append("--devtools"sv);
         arguments.append(ByteString::formatted("--default-time-zone={}", time_zone));
 """)
 
-# WebRTC: выключить совсем или не выдавать сайтам свой IP (соединение только через TURN-серверы).
 rtc = libweb / "WebRTC/RTCPeerConnection.cpp"
 replace(rtc, "#include <LibWebRTCClient/Client.h>\n", "#include <LibWebRTCClient/Client.h>\n#include <stdlib.h>\n")
 replace(rtc, """    config.set("host_candidates"sv, may_capture ? "exposed"sv : "obfuscated"sv);
@@ -641,7 +605,6 @@ replace(rtc, """    if (!WebRTCAgent::the().is_ready())
         return WebIDL::OperationError::create("Unable to start the WebRTC helper"_utf16);
 """)
 
-# Захват экрана и passkey убраны из того, что видят сайты: [Experimental] выключен, пока его не включат явно.
 replace(libweb / "MediaCapture/MediaDevices.idl",
         "[CreatesPromise, ImplementedIn=Rust] Promise<MediaStream> getDisplayMedia(",
         "[CreatesPromise, ImplementedIn=Rust, Experimental] Promise<MediaStream> getDisplayMedia(")
@@ -651,10 +614,8 @@ replace(libweb / "HTML/Navigator.idl",
 replace(libweb / "WebAuthentication/PublicKeyCredential.idl",
         "[SecureContext, Exposed=Window, ImplementedIn=Rust]\ninterface PublicKeyCredential :",
         "[SecureContext, Exposed=Window, ImplementedIn=Rust, Experimental]\ninterface PublicKeyCredential :")
-# Сам процесс захвата экрана не собирается и в APK не попадает.
 replace(build_native, "| grep -v '[()]' | tr -d ' ')", "| grep -v '[()]' | grep -v ScreenCaptureServer | tr -d ' ')")
 
-# Сторонние куки: не отдавать и не сохранять. partition_key непустой ровно тогда, когда контекст сторонний.
 replace(cookie_jar, "    auto cookie_list = get_matching_cookies(url, source, partition_key_for(url, context), same_site_context);\n",
         """    auto partition_key = partition_key_for(url, context);
     if (!partition_key.is_empty() && getenv("LADYBIRD_BLOCK_THIRD_PARTY_COOKIES"))
@@ -668,8 +629,6 @@ replace(cookie_jar, "    // 1. A user agent MAY ignore a received cookie in its 
 """)
 cookie_jar.write_text("#include <stdlib.h>\n" + cookie_jar.read_text())
 
-# Случайный User-Agent: для каждого сайта свой из списка, после перезапуска другой. Только вместо мобильного,
-# чтобы не мешать режиму ПК. Значением переменной служит зерно этого запуска.
 http_cpp = ENGINE / "Libraries/LibFetch/Fetch/Infrastructure/HTTP.cpp"
 replace(http_cpp, "#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>\n",
         "#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>\n#include <LibURL/Site.h>\n#include <stdlib.h>\n")
@@ -698,3 +657,211 @@ replace(http_cpp, """    return loader_config.user_agent_for(top_level_origin, o
     auto chosen = templates[(hash >> 32) % (sizeof(templates) / sizeof(templates[0]))];
     return MUST(String::from_utf8(chosen));
 """)
+
+document_cpp = ENGINE / "Libraries/LibWeb/DOM/Document.cpp"
+replace(document_cpp, "void Document::update_rendering_for_readiness()\n{\n", r"""static i32 viewport_layout_width(Document& document)
+{
+    auto const& scheme = document.url().scheme();
+    if (scheme != "http"sv && scheme != "https"sv && scheme != "file"sv)
+        return 0;
+    if (document.content_type() != u"text/html"sv && document.content_type() != u"application/xhtml+xml"sv)
+        return 0;
+
+    i32 layout_width = 980;
+    document.for_each_in_subtree_of_type<HTML::HTMLMetaElement>([&](HTML::HTMLMetaElement& element) {
+        auto name = element.name();
+        if (!name.has_value())
+            return TraversalDecision::Continue;
+        if (name->equals_ignoring_ascii_case(u"handheldfriendly"sv) || name->equals_ignoring_ascii_case(u"mobileoptimized"sv)) {
+            layout_width = 0;
+            return TraversalDecision::Continue;
+        }
+        auto content = element.attribute(HTML::AttributeNames::content);
+        if (!name->equals_ignoring_ascii_case(u"viewport"sv) || !content.has_value())
+            return TraversalDecision::Continue;
+
+        auto text = content->to_utf8();
+        Optional<i32> width;
+        bool has_initial_scale = false;
+        auto is_separator = [](char byte) { return byte == ',' || byte == ';'; };
+        for (auto part : text.bytes_as_string_view().split_view_if(is_separator)) {
+            auto equals = part.find('=');
+            if (!equals.has_value())
+                continue;
+            auto key = part.substring_view(0, *equals).trim_whitespace();
+            auto value = part.substring_view(*equals + 1).trim_whitespace();
+            if (key.equals_ignoring_ascii_case("initial-scale"sv))
+                has_initial_scale = true;
+            if (!key.equals_ignoring_ascii_case("width"sv))
+                continue;
+            i32 number = 0;
+            for (auto byte : value) {
+                if (byte < '0' || byte > '9' || number > 4000)
+                    break;
+                number = number * 10 + (byte - '0');
+            }
+            width = number == 0 ? 0 : clamp(number, 200, 4000);
+        }
+        if (width.has_value())
+            layout_width = *width;
+        else if (has_initial_scale)
+            layout_width = 0;
+        return TraversalDecision::Continue;
+    });
+    return layout_width;
+}
+
+static void report_viewport_layout_width(Document& document)
+{
+    if (document.readiness() == HTML::DocumentReadyState::Loading)
+        return;
+    auto navigable = document.navigable();
+    if (!navigable || !navigable->is_top_level_traversable() || !document.is_active())
+        return;
+    document.page().client().page_did_change_viewport_layout_width(viewport_layout_width(document));
+}
+
+void Document::update_rendering_for_readiness()
+{
+    report_viewport_layout_width(*this);
+
+""")
+replace(document_cpp, """            if (!navigable || !navigable->is_top_level_traversable() || !document->is_active())
+                return;
+            if (auto title""", """            if (!navigable || !navigable->is_top_level_traversable() || !document->is_active())
+                return;
+            report_viewport_layout_width(document);
+            if (auto title""")
+
+replace(ENGINE / "Libraries/LibWeb/Page/Page.h", "    virtual void page_did_change_theme_color(Gfx::Color) { }\n",
+        "    virtual void page_did_change_theme_color(Gfx::Color) { }\n    virtual void page_did_change_viewport_layout_width(i32) { }\n")
+replace(ENGINE / "Services/WebContent/PageClient.h", "    virtual void page_did_change_theme_color(Gfx::Color color) override;\n",
+        "    virtual void page_did_change_theme_color(Gfx::Color color) override;\n    virtual void page_did_change_viewport_layout_width(i32 width) override;\n")
+replace(ENGINE / "Services/WebContent/PageClient.cpp", "void PageClient::page_did_change_theme_color(Gfx::Color color)\n",
+        """void PageClient::page_did_change_viewport_layout_width(i32 width)
+{
+    client().async_did_change_viewport_layout_width(m_id, width);
+}
+
+void PageClient::page_did_change_theme_color(Gfx::Color color)
+""")
+replace(ENGINE / "Services/WebContent/WebContentClient.ipc", "    did_change_theme_color(Web::PageId page_id, Gfx::Color color) =|\n",
+        "    did_change_theme_color(Web::PageId page_id, Gfx::Color color) =|\n    did_change_viewport_layout_width(Web::PageId page_id, i32 width) =|\n")
+replace(ENGINE / "Libraries/LibWebView/WebContentPage.h", "    virtual void did_change_theme_color(Gfx::Color color) override;\n",
+        "    virtual void did_change_theme_color(Gfx::Color color) override;\n    virtual void did_change_viewport_layout_width(i32 width) override;\n")
+replace(ENGINE / "Libraries/LibWebView/WebContentPage.cpp", "void WebContentPage::did_change_theme_color(Gfx::Color color)\n",
+        """void WebContentPage::did_change_viewport_layout_width(i32 width)
+{
+    if (displays_tab())
+        view().did_change_viewport_layout_width({}, width);
+}
+
+void WebContentPage::did_change_theme_color(Gfx::Color color)
+""")
+
+view_h = ENGINE / "Libraries/LibWebView/ViewImplementation.h"
+replace(view_h, "    void did_change_background_color(Badge<WebContentPage>, Gfx::Color);\n",
+        "    void did_change_background_color(Badge<WebContentPage>, Gfx::Color);\n    void did_change_viewport_layout_width(Badge<WebContentPage>, i32);\n")
+replace(view_h, "    double m_zoom_level { 1.0 };\n", """    double m_zoom_level { 1.0 };
+    i32 m_viewport_layout_width { 0 };
+    double m_viewport_scale { 1.0 };
+    bool update_viewport_scale();
+""")
+
+import sys
+
+view_cpp = ENGINE / "Libraries/LibWebView/ViewImplementation.cpp"
+text = view_cpp.read_text()
+for old, new, count in [
+    ("async_set_zoom_level(m_zoom_level);", "async_set_zoom_level(m_zoom_level * m_viewport_scale);", 3),
+    ("/= zoom_level();", "/= zoom_level() * m_viewport_scale;", 4),
+    ("void ViewImplementation::handle_resize()\n{\n", """bool ViewImplementation::update_viewport_scale()
+{
+    double scale = 1.0;
+    double width = viewport_size().width().value() / m_device_pixel_ratio;
+    if (m_viewport_layout_width > 0 && width > 0 && width < m_viewport_layout_width)
+        scale = width / m_viewport_layout_width;
+    if (scale == m_viewport_scale)
+        return false;
+    m_viewport_scale = scale;
+    return true;
+}
+
+void ViewImplementation::did_change_viewport_layout_width(Badge<WebContentPage>, i32 width)
+{
+    m_viewport_layout_width = width;
+    if (update_viewport_scale())
+        update_zoom();
+}
+
+void ViewImplementation::handle_resize()
+{
+    if (update_viewport_scale())
+        update_zoom();
+
+""", 1),
+]:
+    if text.count(old) != count:
+        sys.exit(f"{view_cpp}: ожидалось {count} вхождений {old!r}, найдено {text.count(old)}")
+    text = text.replace(old, new)
+view_cpp.write_text(text)
+
+fonts = ENGINE / "Libraries/LibGfx/Rust/src/system_fonts/shared_font_provider.rs"
+replace(fonts, "impl<Server: FontServer> SystemFontProvider for SharedFontProvider<Server> {\n",
+        """\
+fn is_hidden(name: &Utf16FlyString) -> bool {
+    if std::env::var_os("LADYBIRD_HIDE_FONTS").is_none() {
+        return false;
+    }
+    let name = String::from_utf16_lossy(&name.to_utf16()).to_ascii_lowercase();
+    let standard_prefixes = ["roboto", "noto", "droid", "sans-serif", "serif"];
+    let standard_names = [
+        "monospace",
+        "cursive",
+        "casual",
+        "fantasy",
+        "system-ui",
+        "arial",
+        "helvetica",
+        "times",
+        "times new roman",
+        "courier",
+        "courier new",
+        "verdana",
+        "georgia",
+        "tahoma",
+        "dancing script",
+        "coming soon",
+        "cutive mono",
+        "carrois gothic sc",
+    ];
+    !standard_prefixes.iter().any(|prefix| name.starts_with(prefix)) && !standard_names.contains(&name.as_str())
+}
+
+impl<Server: FontServer> SystemFontProvider for SharedFontProvider<Server> {
+""")
+replace(fonts, """            return Some(typeface);
+        }
+        if let Some(face) = self.catalog.match_style(family, style) {""", """            return Some(typeface);
+        }
+        if is_hidden(family) {
+            return None;
+        }
+        if let Some(face) = self.catalog.match_style(family, style) {""")
+replace(fonts, """        for face in self.catalog.faces_of_family(family) {
+            if !matches!(state.typefaces.get(&face.face_id), Some(None)) {""", """        for face in self.catalog.faces_of_family(family) {
+            if !is_hidden(family) && !matches!(state.typefaces.get(&face.face_id), Some(None)) {""")
+replace(fonts, "self.state().resource_fonts.has_family(family) || self.catalog.faces_of_family(family).next().is_some()",
+        "self.state().resource_fonts.has_family(family)\n            || (!is_hidden(family) && self.catalog.faces_of_family(family).next().is_some())")
+replace(fonts, """    fn typeface_by_local_name(&self, name: &Utf16FlyString) -> Option<Arc<Typeface>> {
+        let mut state""", """    fn typeface_by_local_name(&self, name: &Utf16FlyString) -> Option<Arc<Typeface>> {
+        if is_hidden(name) {
+            return None;
+        }
+        let mut state""")
+replace(fonts, """    fn resolve_family(&self, family: &Utf16FlyString, weight: u16, slope: u8) -> Option<Utf16FlyString> {
+        self.state()""", """    fn resolve_family(&self, family: &Utf16FlyString, weight: u16, slope: u8) -> Option<Utf16FlyString> {
+        if is_hidden(family) {
+            return None;
+        }
+        self.state()""")

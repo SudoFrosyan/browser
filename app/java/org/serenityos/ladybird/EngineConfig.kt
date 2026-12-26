@@ -1,6 +1,7 @@
 package org.serenityos.ladybird
 
 import android.content.Context
+import android.net.Uri
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -8,9 +9,7 @@ import java.security.SecureRandom
 import java.util.Locale
 import java.util.zip.ZipFile
 
-/** Всё, что движок получает перед запуском и сразу после: ресурсы, переменные окружения, постоянные настройки. */
 class EngineConfig(private val context: Context, private val settings: Settings) {
-    /** Постоянные настройки. Движок хранит их сам и принимает изменения как JSON. */
     fun applySettings(update: (String) -> Unit) {
         val lists = JSONArray()
         for ((name, number) in listOf("adguardRussian" to 1, "adguardMobile" to 11)) {
@@ -28,16 +27,26 @@ class EngineConfig(private val context: Context, private val settings: Settings)
             .put("enabled", true)
             .put("features", JSONObject().put("contentBlockerSubscriptionUpdates", updates))
         update(JSONObject()
-            // Без этого движок при каждом запуске стирает сессионные куки и сайты разлогинивают.
             .put("restorePreviousSession", true)
             .put("globalPrivacyControl", true)
-            // Движок хранит языки сам, поэтому без своего значения отправляем системные, иначе останутся старые.
             .put("languages", JSONArray(browserLanguages()))
             .put("contentBlockers", blockers)
+            .put("dnsSettings", dnsSettings())
             .put("backgroundNetworking", background(false))
             .toString())
-        // Движок ищет списки для скачивания, когда обновления включаются.
         update(JSONObject().put("backgroundNetworking", background(true)).toString())
+    }
+
+    private fun dnsSettings(): JSONObject {
+        val server = Uri.parse(settings.dns)
+        val host = server.host ?: return JSONObject().put("mode", "system")
+        return JSONObject()
+            .put("mode", "custom")
+            .put("type", "https")
+            .put("server", host)
+            .put("port", if (server.port > 0) server.port else 443)
+            .put("path", server.path?.ifEmpty { null } ?: "/dns-query")
+            .put("dnssec", false)
     }
 
     private fun browserLanguages(): List<String> =
@@ -46,14 +55,12 @@ class EngineConfig(private val context: Context, private val settings: Settings)
             listOf(system.toLanguageTag(), system.language).distinct()
         }
 
-    /** Защиты, с которыми стартуют процессы движка. Задаются до его запуска. */
     fun setUpEnvironment(set: (String, String?) -> Unit) {
         set("LADYBIRD_CT_LOGS", File(context.filesDir, "ct-logs.cnf").absolutePath)
         set("LADYBIRD_GUARD_LOCAL_NETWORK", "1")
         val jit = settings.jit
         set("LADYBIRD_FORBID_NEW_EXECUTABLE_MEMORY", if (jit) null else "1")
         set("LIBWASM_JIT", if (jit) null else "off")
-        // Больше двух потоков компиляции не помещаются в адресное пространство части телефонов.
         set("LIBJS_JIT", if (jit) "compile-threads=2" else "off")
         set("LADYBIRD_FORCE_CPU_PAINTING", if (settings.cpuPainting) "1" else null)
         set("LADYBIRD_UNSANDBOXED_GPU", if (!settings.cpuPainting && settings.unsandboxedGpu) "1" else null)
@@ -62,7 +69,6 @@ class EngineConfig(private val context: Context, private val settings: Settings)
         set("LADYBIRD_DISABLE_AV1", if (settings.av1) null else "1")
         set("LADYBIRD_DEVTOOLS", if (settings.devTools) "1" else null)
 
-        // Зерно шума новое при каждом запуске.
         val random = SecureRandom()
         fun seed(on: Boolean) = if (on) (random.nextLong() ushr 1).toString() else null
         set("LADYBIRD_NOISE_CANVAS", seed(settings.noiseCanvas))
@@ -75,6 +81,7 @@ class EngineConfig(private val context: Context, private val settings: Settings)
         set("LADYBIRD_RANDOM_USER_AGENT",
             seed(settings.randomUserAgent && own(Fingerprint.USER_AGENT) == null))
         set("LADYBIRD_BLOCK_THIRD_PARTY_COOKIES", if (settings.blockThirdPartyCookies) "1" else null)
+        set("LADYBIRD_HIDE_FONTS", if (settings.hideFonts) "1" else null)
         set("LADYBIRD_TIMEZONE", own(Fingerprint.TIMEZONE))
         set("LADYBIRD_CORES", own(Fingerprint.CORES))
         set("LADYBIRD_SCREEN", own(Fingerprint.SCREEN))
@@ -82,7 +89,6 @@ class EngineConfig(private val context: Context, private val settings: Settings)
         set("LADYBIRD_GL_RENDERER", own(Fingerprint.GL_RENDERER) ?: if (settings.hideGpu) "WebKit WebGL" else null)
     }
 
-    /** Распаковывает ресурсы движка из APK после установки или обновления. */
     fun unpackResources(root: File) = with(context) {
         val certificates = File(filesDir, "cacert.pem")
         if (!certificates.exists())

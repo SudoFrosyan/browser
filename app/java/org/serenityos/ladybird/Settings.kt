@@ -4,21 +4,17 @@ import android.content.Context
 import android.os.Build
 import java.util.TimeZone
 
-/** Настройки приложения. Всё, кроме экономии памяти, движок читает только при запуске. */
 class Settings(context: Context) {
     private val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
 
-    /** JIT ускоряет JavaScript и WebAssembly, но это самая частая мишень эксплойтов. */
     var jit: Boolean
         get() = prefs.getBoolean("jit", false)
         set(value) = save("jit", value)
 
-    /** На Android 11 и старше отрисовка через GPU ещё не проверена, поэтому там по умолчанию процессор. */
     var cpuPainting: Boolean
         get() = prefs.getBoolean("cpuPainting", Build.VERSION.SDK_INT <= Build.VERSION_CODES.R)
         set(value) = save("cpuPainting", value)
 
-    /** Запасной вариант, если GPU не работает в песочнице. Тогда взлом процесса отрисовки открывает данные браузера. */
     var unsandboxedGpu: Boolean
         get() = prefs.getBoolean("unsandboxedGpu", false)
         set(value) = save("unsandboxedGpu", value)
@@ -27,7 +23,6 @@ class Settings(context: Context) {
         get() = prefs.getBoolean("webgl", true)
         set(value) = save("webgl", value)
 
-    /** AV1 телефоны без аппаратного декодера считают на процессоре. */
     var av1: Boolean
         get() = prefs.getBoolean("av1", false)
         set(value) = save("av1", value)
@@ -44,7 +39,6 @@ class Settings(context: Context) {
         get() = prefs.getBoolean("devTools", false)
         set(value) = save("devTools", value)
 
-    /** Шум при чтении canvas, WebGL и звука: отпечаток меняется после каждой загрузки страницы. */
     var noiseCanvas: Boolean
         get() = prefs.getBoolean("noiseCanvas", true)
         set(value) = save("noiseCanvas", value)
@@ -67,7 +61,6 @@ class Settings(context: Context) {
             prefs.edit().putString("webrtc", value.name).commit()
         }
 
-    /** Вырезать из ссылок utm, fbclid и прочие метки слежки. */
     var stripTracking: Boolean
         get() = prefs.getBoolean("stripTracking", true)
         set(value) = save("stripTracking", value)
@@ -84,22 +77,58 @@ class Settings(context: Context) {
         get() = prefs.getBoolean("randomUserAgent", false)
         set(value) = save("randomUserAgent", value)
 
-    /** Просить у сайтов версию для компьютера. */
     var desktop: Boolean
         get() = prefs.getBoolean("desktop", false)
         set(value) = save("desktop", value)
 
-    /** Поле своего отпечатка; пустая строка означает настоящее значение. */
+    var hideFonts: Boolean
+        get() = prefs.getBoolean("hideFonts", true)
+        set(value) = save("hideFonts", value)
+
+    var lock: Boolean
+        get() = prefs.getBoolean("lock", false)
+        set(value) = save("lock", value)
+
+    var clearOnExit: ClearOnExit
+        get() = ClearOnExit.entries.firstOrNull { it.name == prefs.getString("clearOnExit", null) } ?: ClearOnExit.OFF
+        set(value) {
+            prefs.edit().putString("clearOnExit", value.name).commit()
+        }
+
+    var keepSites: String
+        get() = prefs.getString("keepSites", "").orEmpty()
+        set(value) {
+            prefs.edit().putString("keepSites", value).commit()
+        }
+
+    fun keptSites(): List<String> =
+        keepSites.split(',', ' ', '\n').map { it.trim().lowercase().removePrefix("www.") }.filter { it.isNotEmpty() }
+
+    var dns: String
+        get() = prefs.getString("dns", "").orEmpty()
+        set(value) {
+            prefs.edit().putString("dns", value).commit()
+        }
+
+    var restarting: Boolean
+        get() = prefs.getBoolean("restarting", false)
+        set(value) = save("restarting", value)
+
     fun fingerprint(field: Fingerprint): String = prefs.getString("fp.${field.name}", "").orEmpty()
 
     fun setFingerprint(field: Fingerprint, value: String) {
         prefs.edit().putString("fp.${field.name}", value).commit()
     }
 
-    // commit(), а не apply(): сразу после настройки приложение могут перезапустить.
     private fun save(key: String, value: Boolean) {
         prefs.edit().putBoolean(key, value).commit()
     }
+}
+
+enum class ClearOnExit(val title: String) {
+    OFF("выключена"),
+    ALL("всё"),
+    EXCEPT("кроме выбранных"),
 }
 
 enum class WebRtc(val title: String, val about: String) {

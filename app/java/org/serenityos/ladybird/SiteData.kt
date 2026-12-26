@@ -4,7 +4,6 @@ import android.app.AlertDialog
 import android.net.Uri
 import android.widget.Toast
 
-/** «Удалить данные»: у текущего сайта, у выбранного или вообще всё. */
 class SiteData(private val browser: LadybirdActivity) {
     fun ask() {
         AlertDialog.Builder(browser)
@@ -49,12 +48,25 @@ class SiteData(private val browser: LadybirdActivity) {
             val uri = Uri.parse(it)
             origins.add("${uri.scheme}://${uri.encodedAuthority}")
         }
-        // Отдельной операции в протоколе нет: patch/apply.py ловит это имя в C++.
         origins.forEach { browser.setSitePermission(it, "clear-site-data", "") }
         browser.sitePermissionDecisions().filter { Store.siteOf(it.origin) == site }
             .forEach { browser.setSitePermission(it.origin, it.permission, "") }
         browser.store.forget { matches(it.url) }
         browser.openTabs.filter { matches(it.url) }.forEach { it.view?.impl?.reload() }
+    }
+
+    fun deleteAllExcept(kept: List<String>) {
+        fun isKept(site: String) = kept.any { site == it || site.endsWith(".$it") || it.endsWith(".$site") }
+        val (saved, index) = browser.store.loadTabs()
+        val urls = browser.store.history.map { it.url } + saved.map { it.url }
+        urls.mapNotNull { Store.siteOf(it) }.distinct().filterNot(::isKept).forEach { deleteSite(it) }
+        browser.clearCookiesExcept(kept)
+        browser.clearCache()
+        browser.sitePermissionDecisions().filter { Store.siteOf(it.origin)?.let(::isKept) != true }
+            .forEach { browser.setSitePermission(it.origin, it.permission, "") }
+        browser.store.forget { Store.siteOf(it.url)?.let(::isKept) != true }
+        val tabs = saved.filter { tab -> Store.siteOf(tab.url)?.let(::isKept) == true }
+        browser.store.saveTabs(tabs, tabs.indexOf(saved.getOrNull(index)))
     }
 
     private fun deleteEverything() {

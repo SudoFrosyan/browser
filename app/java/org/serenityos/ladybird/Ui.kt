@@ -14,7 +14,6 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 
-/** Цвета светлой и тёмной темы. */
 class Palette(val dark: Boolean) {
     val background = if (dark) 0xff111113.toInt() else 0xffffffff.toInt()
     val field = if (dark) 0xff232327.toInt() else 0xfff0f0f3.toInt()
@@ -42,7 +41,6 @@ fun Activity.label(value: String, size: Float, color: Int): TextView = TextView(
     ellipsize = TextUtils.TruncateAt.END
 }
 
-/** Квадратная кнопка с одним символом. */
 fun Activity.symbol(value: String, palette: Palette, action: () -> Unit): TextView = label(value, 20f, palette.text).apply {
     gravity = Gravity.CENTER
     minWidth = dp(44)
@@ -55,11 +53,9 @@ class Row(
     val title: String,
     val subtitle: String,
     val open: () -> Unit,
-    /** Крестик справа; без него, если null. */
     val remove: (() -> Unit)?,
 )
 
-/** Заголовок, прокручиваемый список и кнопка внизу. [fill] перечитывает строки. */
 class ListView(val root: View, val fill: () -> Unit)
 
 fun Activity.listView(title: String, rows: () -> List<Row>, footer: String? = null, onFooter: (() -> Unit)? = null): ListView {
@@ -124,7 +120,6 @@ fun Activity.listView(title: String, rows: () -> List<Row>, footer: String? = nu
     return ListView(root, ::fill)
 }
 
-/** Список поверх браузера: вкладки и расширения. Если задан [refreshMillis], перечитывается по таймеру. */
 fun Activity.listScreen(
     title: String,
     rows: () -> List<Row>,

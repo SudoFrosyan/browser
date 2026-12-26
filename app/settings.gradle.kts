@@ -1,4 +1,3 @@
-// Maven Central с машин GitHub часто отвечает 429, поэтому сначала идём в его зеркало у Google.
 pluginManagement {
     repositories {
         google()

@@ -36,7 +36,6 @@ class DownloadsActivity : ScreenActivity() {
                         Toast.makeText(this, "Нечем открыть файл", Toast.LENGTH_SHORT).show()
                 },
                 remove = {
-                    // Идущую отменяем сразу, готовый файл удаляем только после вопроса.
                     if (state?.done == true)
                         confirm("Удалить файл ${entry.name}?") { browser.downloads.delete(entry) }
                     else

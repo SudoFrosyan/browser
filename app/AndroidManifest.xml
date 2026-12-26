@@ -1,12 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <!-- Чтобы скачанный APK можно было открыть из списка загрузок. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
-    <!-- Спрашиваются только когда ты разрешаешь это сайту. -->
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.CAMERA" />
@@ -14,7 +13,6 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
-    <!-- Приложения, которым можно отдать ссылки mailto:, tel: и подобные. -->
     <queries>
         <intent>
             <action android:name="android.intent.action.VIEW" />
@@ -87,7 +85,6 @@
             </intent-filter>
         </activity>
 
-        <!-- Экраны меню. Движок живёт в LadybirdActivity, они обращаются к нему. -->
         <activity
             android:name=".SettingsActivity"
             android:exported="false"
@@ -113,7 +110,6 @@
             android:exported="false"
             android:theme="@style/Theme.Browser.Screen" />
 
-        <!-- Процесс движка со своим пользователем Android для каждого сайта. -->
         <service
             android:name=".IsolatedHelperService"
             android:exported="false"

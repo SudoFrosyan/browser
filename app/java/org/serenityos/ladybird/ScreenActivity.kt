@@ -5,14 +5,9 @@ import android.app.AlertDialog
 import android.os.Bundle
 import android.view.WindowInsetsController
 
-/**
- * Основа экранов меню: список с заголовком. Движок живёт в LadybirdActivity под ними, поэтому без неё
- * (Android пересоздал процесс) экран сразу закрывается.
- */
 abstract class ScreenActivity : Activity() {
     protected abstract val heading: String
     protected open val footer: String? = null
-    /** Как часто перечитывать список; 0 — только после действий. */
     protected open val refreshMillis: Long = 0
 
     private var list: ListView? = null
@@ -38,6 +33,15 @@ abstract class ScreenActivity : Activity() {
         setContentView(view.root)
         val bars = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
         window.insetsController?.setSystemBarsAppearance(if (isNight) 0 else bars, bars)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (isFinishing)
+            return
+        browser.lock.protectWindow(window)
+        if (browser.lock.isLocked)
+            finish()
     }
 
     override fun onResume() {

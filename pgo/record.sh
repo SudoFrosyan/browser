@@ -1,18 +1,14 @@
 #!/usr/bin/env bash
-# Записывает профиль для PGO. Запускается внутри CI-образа Ladybird на ARM64: record.sh <корень репозитория>.
-# Собирает настольный Ladybird со счётчиками, гоняет на нём Speedometer 3 и пишет pgo/ladybird.proftext.
 set -euo pipefail
 
 ROOT=$1
 ENGINE=$ROOT/engine
 git config --global --add safe.directory '*'
 
-# Тот же clang 21, что и в Android NDK r29: иначе профиль подойдёт заметно хуже.
 apt-get update
 apt-get install -y --no-install-recommends clang-21 lld-21 llvm-21 libclang-rt-21-dev
 
 cd "$ENGINE"
-# Движок требует, чтобы rustc и clang были на одном LLVM. Счётчики пишем только для C++, поэтому это не нужно.
 python3 - <<'PY'
 from pathlib import Path
 
@@ -30,8 +26,6 @@ replace(options, """    set(RUSTC_TARGET_PGO_FLAGS -Cprofile-generate=${CMAKE_BI
 """, """    set(RUSTC_TARGET_PGO_FLAGS)
 """)
 replace("Meta/record-pgo-profile.py", '{"C++", "Rust"} - languages_in_profile', '{"C++"} - languages_in_profile')
-# Порог общего числа счётчиков в движке рассчитан на C++ вместе с Rust. Вместо него проверяем главное:
-# попали ли в профиль счётчики отрисовщика страниц (вёрстка есть только в нём), и печатаем, что записал каждый процесс.
 replace("Meta/record-pgo-profile.py", """    if summary["total_count"] < MINIMUM_TOTAL_COUNT:
         log(f"{workload} recorded a total count below {MINIMUM_TOTAL_COUNT}")
         return None
@@ -50,7 +44,6 @@ replace("Meta/record-pgo-profile.py", """    if summary["total_count"] < MINIMUM
         log(f"{workload} recorded no counts from the page renderer")
         return None
 """)
-# Браузер со счётчиками выходит медленно, а убитый процесс свой профиль не записывает.
 replace("../web-benchmarks/run.py", "SHUTDOWN_GRACE_PERIOD_SECONDS = 10", "SHUTDOWN_GRACE_PERIOD_SECONDS = 600")
 PY
 export PYTHONUNBUFFERED=1
@@ -73,6 +66,5 @@ python3 -m venv /tmp/web-benchmarks-venv
     --executable "$ENGINE/Build/pgo/bin/ladybird" --web-benchmarks "$ROOT/web-benchmarks" \
     --llvm-profdata llvm-profdata-21 --workloads Speedometer3 --output /tmp/ladybird.profdata --work-dir /tmp/pgo-training
 
-# Текстовый вид читается любой версией llvm-profdata, в том числе той, что в NDK.
 mkdir -p "$ROOT/pgo-out"
 llvm-profdata-21 merge --text -o "$ROOT/pgo-out/ladybird.proftext" /tmp/ladybird.profdata

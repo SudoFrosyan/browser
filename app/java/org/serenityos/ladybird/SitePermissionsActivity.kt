@@ -2,7 +2,6 @@ package org.serenityos.ladybird
 
 class SitePermissionsActivity : ScreenActivity() {
     override val heading = "Разрешения сайтов"
-    // Движок применяет изменения не мгновенно, поэтому список перечитывается сам.
     override val refreshMillis = 700L
 
     override fun rows(): List<Row> = browser.sitePermissionDecisions().sortedBy { it.origin }.map { decision ->

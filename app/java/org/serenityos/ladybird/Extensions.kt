@@ -8,10 +8,8 @@ import android.view.ViewGroup
 import android.view.Window
 import android.widget.LinearLayout
 
-/** Кнопка расширения, как о ней в последний раз сообщил движок. */
 class ExtensionButton(val id: String, val name: String, val badge: String, val icon: Bitmap?)
 
-/** Всплывающее окно расширения: его страница в листе у нижнего края. Вид уже создал движок. */
 class ExtensionPopup(
     private val activity: Activity,
     val viewId: Long,
@@ -75,7 +73,6 @@ class ExtensionPopup(
         onDismissed(this)
     }
 
-    /** The popup's page asks for little: it closes itself, and other requests of a tab go unanswered. */
     private inner class PopupClient : WebViewClient {
         override fun onLoadStart(url: String, isRedirect: Boolean) {}
         override fun onLoadFinish(url: String, isErrorPage: Boolean) {}

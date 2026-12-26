@@ -10,7 +10,6 @@ class Visit(val url: String, val title: String, val time: Long)
 
 class SavedTab(val url: String, val title: String)
 
-/** История и открытые вкладки в JSON-файлах приватного каталога приложения. */
 class Store(context: Context) {
     private val dir = context.filesDir
     val history = mutableListOf<Visit>()
@@ -75,7 +74,6 @@ class Store(context: Context) {
 
         fun isWeb(url: String): Boolean = url.startsWith("http://") || url.startsWith("https://")
 
-        /** Сайт адреса без www, или null, если это не веб-страница. */
         fun siteOf(url: String): String? =
             if (isWeb(url)) Uri.parse(url).host?.lowercase()?.removePrefix("www.") else null
     }

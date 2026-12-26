@@ -1,5 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Куки и история не уезжают ни в облачный бэкап, ни на другой телефон. -->
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="root" />

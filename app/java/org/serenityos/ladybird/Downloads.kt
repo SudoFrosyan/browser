@@ -16,10 +16,8 @@ import java.io.File
 import java.io.OutputStream
 import java.net.URLDecoder
 
-/** Готовые и идущие через DownloadManager загрузки. */
 class Downloads(private val context: Context) {
     class Entry(
-        /** ID в DownloadManager или -1, если файл записан самим браузером. */
         val id: Long,
         val name: String,
         val contentUri: String,
@@ -65,14 +63,12 @@ class Downloads(private val context: Context) {
         if (mimeType.isNotEmpty())
             request.setMimeType(mimeType)
         if (Store.isWeb(referrer)) {
-            // Только источник, без пути: так ведут себя браузеры по умолчанию для чужих сайтов.
             val from = Uri.parse(referrer)
             request.addRequestHeader("Referer", "${from.scheme}://${from.encodedAuthority}/")
         }
         add(Entry(manager.enqueue(request), name, "", mimeType))
     }
 
-    /** Переносит файл, скачанный самим движком, в общую папку «Загрузки». */
     fun importFile(source: File) {
         val type = MimeTypeMap.getSingleton().getMimeTypeFromExtension(source.extension.lowercase()) ?: ""
         write(source.name, type) { output -> source.inputStream().use { it.copyTo(output) } }
@@ -117,7 +113,6 @@ class Downloads(private val context: Context) {
         return runCatching { context.startActivity(intent) }.isSuccess
     }
 
-    /** Отменяет загрузку или удаляет готовый файл. */
     fun delete(entry: Entry) {
         runCatching {
             if (entry.id >= 0)
